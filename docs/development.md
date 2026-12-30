@@ -34,7 +34,7 @@ whether a drill changes a metric.
 ## Docker (tailnet)
 
 ```powershell
-docker compose up -d --build                      # container "pitching-analyzer" on 127.0.0.1:3202
+docker compose up -d --build                      # container "baseball-mechanics-analyzer" on 127.0.0.1:3202
 tailscale serve --bg --https=8444 http://127.0.0.1:3202   # once; persists across reboots
 ```
 

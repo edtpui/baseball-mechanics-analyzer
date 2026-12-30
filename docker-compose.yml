@@ -1,12 +1,12 @@
-name: pitching-analyzer
+name: baseball-mechanics-analyzer
 
 services:
-  pitching-analyzer:
+  baseball-mechanics-analyzer:
     build:
       context: .
       target: app
-    image: pitching-analyzer:0.2.0
-    container_name: pitching-analyzer
+    image: baseball-mechanics-analyzer:0.2.0
+    container_name: baseball-mechanics-analyzer
     restart: unless-stopped
     # Localhost only. Tailnet devices reach it through `tailscale serve` on this PC (see README);
     # nothing is published on the LAN or the internet.
