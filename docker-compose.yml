@@ -5,7 +5,7 @@ services:
     build:
       context: .
       target: app
-    image: pitching-analyzer:0.1.0
+    image: pitching-analyzer:0.2.0
     container_name: pitching-analyzer
     restart: unless-stopped
     # Localhost only. Tailnet devices reach it through `tailscale serve` on this PC (see README);
