@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Baseball Mechanics Analyzer: markerless pitching, swing and ball-flight analysis from phone video"
+type: software
+authors:
+  - family-names: "Pui"
+    given-names: "Ethan"
+version: 0.2.0
+date-released: 2026-12-30
+license: MIT
+repository-code: "https://github.com/edtpui/pitching-analyzer"
+references:
+  - type: dataset
+    title: "The OpenBiomechanics Project (OBP)"
+    authors:
+      - name: "Driveline Baseball Research and Development"
+      - family-names: "Boddy"
+        given-names: "Kyle"
+    url: "https://github.com/drivelineresearch/openbiomechanics"
