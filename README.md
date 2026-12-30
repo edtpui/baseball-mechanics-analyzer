@@ -153,8 +153,8 @@ The data and models are not in the repository. These steps download them (about 
 and build the reference bundles, which takes roughly 10 to 15 minutes. Commands are for Windows PowerShell and Python 3.14.
 
 ```powershell
-git clone https://github.com/edtpui/pitching-analyzer.git
-cd pitching-analyzer
+git clone https://github.com/edtpui/baseball-mechanics-analyzer.git
+cd baseball-mechanics-analyzer
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt pytest httpx
 .\.venv\Scripts\python.exe scripts\fetch_assets.py
@@ -208,7 +208,7 @@ GitHub's *Cite this repository* button reads [`CITATION.cff`](CITATION.cff), or 
   title   = {Baseball Mechanics Analyzer: markerless pitching, swing and ball-flight analysis from phone video},
   year    = {2026},
   version = {0.2.0},
-  url     = {https://github.com/edtpui/pitching-analyzer}
+  url     = {https://github.com/edtpui/baseball-mechanics-analyzer}
 }
 ```
 

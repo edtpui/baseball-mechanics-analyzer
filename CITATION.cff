@@ -8,7 +8,7 @@ authors:
 version: 0.2.0
 date-released: 2026-12-30
 license: MIT
-repository-code: "https://github.com/edtpui/pitching-analyzer"
+repository-code: "https://github.com/edtpui/baseball-mechanics-analyzer"
 references:
   - type: dataset
     title: "The OpenBiomechanics Project (OBP)"
