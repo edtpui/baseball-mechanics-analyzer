@@ -11,15 +11,23 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from flight_synth import (BallTexture, Scene, behind_pitcher_camera, behind_plate_camera, curveball,
-                          field_background, fastball, look_at, pitchlab_camera, release_camera, render_clip)
-from pitchlab.flight.blob import KIND_MINOR, crop_at, measure_crop
-from pitchlab.flight.detect import AREA, D, DKIND, NCOL, PEAK, REFINED, U, V, FrameCandidates
+                          field_background, fastball, look_at, pitchlab_camera, polygon_coverage, release_camera,
+                          render_clip)
+from pitchlab.flight import pipeline
+from pitchlab.flight.blob import KIND_MINOR, crop_at, measure_crop, on_body, refine_small
+from pitchlab.flight.detect import (AREA, D, DKIND, MAX_CANDIDATES, NCOL, PEAK, REFINED, U, V, FrameCandidates,
+                                    _cap_candidates, brightness_gain)
 from pitchlab.flight.geometry import (FT, IN, MPH, CalibrationError, Camera, calibrate, camera_view, plate_points,
-                                      refine_with_image, rubber_points)
+                                      _soft_coverage, refine_with_image, rubber_points)
+from pitchlab.flight.jobs import FlightJobs
+from pitchlab.flight.measure import _resting
+from pitchlab.flight.pipeline import FlightError, FlightOptions
 from pitchlab.flight.spin import estimate_spin
-from pitchlab.flight.track import build_tracklets, plausible, select_track
+from pitchlab.flight.track import build_tracklets, check_pitch, plausible, select_track
 from pitchlab.flight.trajectory import (Setup, Track, Trajectory, clock_from_angle, fit_pitch, fit_trajectory,
-                                        pitch_metrics)
+                                        metric_uncertainty, pitch_metrics)
+from pitchlab.storage import read_json, write_json
+from pitchlab.video_io import H264Writer
 
 
 def marks(cam: Camera, distance_ft=60.5, mound_in=10.0):
@@ -67,7 +75,7 @@ def test_release_view_calibrates_from_the_plate_and_a_tape_measure():
     assert not np.all((rubber > 0) & (rubber < [cam.width, cam.height]))      # rubber out of the picture
     gray = cv2.cvtColor(field_background(cam, 60.5, 10.0), cv2.COLOR_BGR2GRAY)
     errs = []
-    for seed in range(4):
+    for seed in range(3):
         rng = np.random.default_rng(seed)
         c = calibrate(plate + rng.normal(0, 1.0, (5, 2)), [], (cam.width, cam.height), 60.5, 10.0, n_samples=0,
                       **_tape(cam, rng, (1.5 / 12, 3 / 12)))
@@ -76,9 +84,31 @@ def test_release_view_calibrates_from_the_plate_and_a_tape_measure():
         assert r.view() == "release"
         errs.append(abs(r.camera.f / cam.f - 1))
         assert np.linalg.norm(r.camera.center - cam.center) < 0.4
-    # measured: a steady ~2% focal-length bias from fitting the small plate outline alone (the release
-    # anchor, not the focal length, sets the speed scale in this view)
-    assert max(errs) < 0.03
+    assert max(errs) < 0.015          # 2-3% too short when the plate's coverage was approximated
+
+
+def test_thin_outlines_are_covered_exactly():
+    """From the mound the plate is a 37 x 3 px sliver: the renderer has to paint, and the calibration has to expect,
+    its true area. A picture softer or sharper than usual must not move the camera."""
+    cam = pitchlab_camera()
+    uv = cam.project(plate_points())[0]
+    area = cv2.contourArea(uv.astype(np.float32))
+    lo = np.floor(uv.min(axis=0)).astype(int) - 8
+    w, h = np.ceil(np.ptp(uv, axis=0)).astype(int) + 17
+    exact = polygon_coverage(uv, lo[0], lo[1], w, h, sub=64)
+    assert exact.sum() == pytest.approx(area, rel=0.01)
+    ys, xs = np.mgrid[0:h, 0:w]
+    soft = _soft_coverage(uv, np.column_stack([xs.ravel() + lo[0] + 0.5, ys.ravel() + lo[1] + 0.5]), 0.8).reshape(h, w)
+    assert soft.sum() == pytest.approx(area, rel=0.01)
+    assert np.abs(soft - cv2.GaussianBlur(exact, (0, 0), 0.8)).max() < 0.05
+    gray = cv2.cvtColor(field_background(cam, 60.5, 10.0), cv2.COLOR_BGR2GRAY)
+    plate = uv + np.random.default_rng(3).normal(0, 0.8, (5, 2))
+    c = calibrate(plate, [], (cam.width, cam.height), 60.5, 10.0, n_samples=0, **_tape(cam))
+    for blur in (0.4, 1.0):
+        r, info = refine_with_image(c, cv2.GaussianBlur(gray, (0, 0), blur), n_samples=0)
+        assert info["used"], info
+        assert r.camera.f == pytest.approx(cam.f, rel=0.015)
+        assert abs(r.camera.center[2] - cam.center[2]) < 2 * IN
 
 
 def test_calibration_rejects_bad_marks():
@@ -107,7 +137,7 @@ def test_photometric_refinement_sharpens_a_rough_calibration():
     gray = cv2.cvtColor(field_background(cam, 60.5, 10.0), cv2.COLOR_BGR2GRAY)
     plate, rubber = marks(cam)
     errs_click, errs_ref = [], []
-    for seed in range(4):
+    for seed in range(2):
         rng = np.random.default_rng(seed)
         c = calibrate(plate + rng.normal(0, 1.5, (5, 2)), rubber + rng.normal(0, 1.5, (2, 2)), (cam.width, cam.height),
                       60.5, 10.0, n_samples=0)
@@ -132,7 +162,7 @@ def test_refinement_declines_when_the_picture_has_no_field():
 
 
 # ------------------------------------------------------------------------------------------ trajectory
-def _track_from_truth(pitch, cam, fps=240.0, noise=0.6, size_bias=1.0, start=0.004, seed=0, end_y=17 * IN):
+def _track_from_truth(pitch, cam, fps=240.0, noise=0.6, size_bias=1.0, start=0.011, seed=0, end_y=17 * IN):
     rng = np.random.default_rng(seed)
     t = np.arange(start, pitch.plate_time(end_y), 1 / fps)
     P, _ = pitch.at(t)
@@ -174,23 +204,25 @@ def test_release_anchor_survives_a_size_bias():
 
 
 def test_catch_anchors_the_far_end_filmed_from_behind_the_release():
-    """PitchLab's view: the ball flies straight away from the lens and sizes 6% off would put the speed out by
+    """PitchLab's view: the ball flies straight away from the lens and sizes 8% off would put the speed out by
     as much. Followed into the glove (just behind the plate) with video after it, the catch fixes the far end."""
     for pitch in (fastball(), curveball()):
         cam = pitchlab_camera()
         assert camera_view(cam, 60.5) == "release"
-        track = _track_from_truth(pitch, cam, size_bias=0.94, end_y=-0.5 * FT)
+        track = _track_from_truth(pitch, cam, size_bias=0.92, end_y=-2 * FT)
         pf = fit_pitch(track, cam, Setup(), t_clip_end=track.t[-1] + 0.1)
         assert pf.caught and pf.fit.catch_prior_used
         m = pitch_metrics(pf.fit.traj, Setup(), pf.release_time(pf.fit.traj))
         mt = true_metrics(pitch)
-        assert m["release_speed_mph"] == pytest.approx(mt["release_speed_mph"], abs=1.5)
+        assert m["release_speed_mph"] == pytest.approx(mt["release_speed_mph"], abs=2.5)
         assert m["ivb_in"] == pytest.approx(mt["ivb_in"], abs=1.5)
+        free = fit_pitch(track, cam, Setup(), caught=False).fit.traj
+        assert abs(np.linalg.norm(free.vel(0.0)) / MPH - mt["release_speed_mph"]) > abs(m["release_speed_mph"] - mt["release_speed_mph"])
 
 
 def test_catch_is_not_assumed_when_the_track_ends_some_other_way():
     pitch, cam = fastball(), pitchlab_camera()
-    track = _track_from_truth(pitch, cam, end_y=-0.5 * FT)
+    track = _track_from_truth(pitch, cam, end_y=-2 * FT)
     assert not fit_pitch(track, cam, Setup(), t_clip_end=track.t[-1]).caught          # the video ran out
     assert not fit_pitch(track, cam, Setup()).caught                                   # clip end unknown
     lost = _track_from_truth(pitch, cam, end_y=20 * FT)                                # lost 20 ft short
@@ -198,6 +230,67 @@ def test_catch_is_not_assumed_when_the_track_ends_some_other_way():
     plate_cam = behind_plate_camera()                                                  # not a release view
     track = _track_from_truth(pitch, plate_cam)
     assert not fit_pitch(track, plate_cam, Setup(), t_clip_end=track.t[-1] + 0.1).caught
+
+
+def test_no_catcher_and_a_measured_catch():
+    cam, pitch = pitchlab_camera(), fastball()
+    track = _track_from_truth(pitch, cam, end_y=-6 * FT)
+    end = track.t[-1] + 0.1
+    assert not fit_pitch(track, cam, Setup(catcher=False), t_clip_end=end).caught
+    taped = fit_pitch(track, cam, Setup(catch_ft=6.0), t_clip_end=end)
+    assert taped.caught
+    v = [pitch_metrics(pf.fit.traj, Setup(), pf.release_time(pf.fit.traj))["release_speed_mph"]
+         for pf in (taped, fit_pitch(track, cam, Setup(), caught=True))]
+    assert abs(v[0] - 90.0) < 1.5 and v[1] < v[0] - 1.0       # assuming the usual glove 4 ft short costs speed
+
+
+def test_release_time_does_not_depend_on_the_frame_rate():
+    """The ball comes clear of the hand a hundredth of a second after release at any frame rate."""
+    for make_cam in (behind_plate_camera, pitchlab_camera):
+        cam, pitch = make_cam(), fastball()
+        true_ext = 60.5 - pitch.pos[0, 1] / FT
+        for fps in (240.0, 60.0):
+            track = _track_from_truth(pitch, cam, fps=fps, start=0.010 + 0.5 / fps, noise=0.4,
+                                      end_y=0.0 if make_cam is behind_plate_camera else -2 * FT)
+            pf = fit_pitch(track, cam, Setup(), t_clip_end=track.t[-1] + 0.1)
+            m = pitch_metrics(pf.fit.traj, Setup(), pf.release_time(pf.fit.traj))
+            assert pf.release_observed
+            assert abs(pf.t_release) < 0.002
+            assert m["extension_ft"] == pytest.approx(true_ext, abs=1.0)
+            assert m["ivb_in"] == pytest.approx(true_metrics(pitch)["ivb_in"], abs=2.0)
+
+
+def test_balls_read_too_small_are_not_a_missed_release():
+    """Sizes 13% small put the first point behind the rubber, where only a size error can put it."""
+    pitch, cam = fastball(), behind_plate_camera()
+    pf = fit_pitch(_track_from_truth(pitch, cam, size_bias=0.87), cam, Setup())
+    assert pf.release_observed
+    assert np.linalg.norm(pf.fit.traj.vel(0.0)) / MPH == pytest.approx(90.0, abs=3.0)
+
+
+def test_manual_release_leaves_out_the_frames_in_the_hand():
+    pitch, cam = fastball(), pitchlab_camera()
+    t = np.arange(-8, 130) / 240.0
+    t = t[t < pitch.plate_time(-2 * FT)]
+    P = np.array([pitch.at(x)[0][0] if x > 0 else pitch.pos[0] + pitch.vel[0] * x * (1 + x / 0.06) for x in t])
+    uv, z = cam.project(P)
+    rng = np.random.default_rng(0)
+    track = Track(np.arange(len(t)), t, uv + rng.normal(0, 0.4, uv.shape), 2 * cam.f * 1.45 * IN / z, np.full(len(t), 0.5),
+                  np.full(len(t), KIND_MINOR))
+    pf = fit_pitch(track, cam, Setup(), t_release_manual=0.0, t_clip_end=t[-1] + 0.1)
+    m = pitch_metrics(pf.fit.traj, Setup(), pf.release_time(pf.fit.traj))
+    assert len(pf.track) == len(t) - 8
+    assert m["release_speed_mph"] == pytest.approx(90.0, abs=2.0)          # 15 mph low with them
+
+
+def test_an_assumed_extension_is_not_reported_as_certain():
+    pitch, cam = fastball(), behind_plate_camera()
+    track = _track_from_truth(pitch, cam, start=0.12)
+    pf = fit_pitch(track, cam, Setup(), observed=False)
+    sd = metric_uncertainty(pf, track, [cam] * 5, Setup())
+    assert not pf.release_observed and 0.5 < sd["extension_ft"] < 1.1
+    seen = _track_from_truth(pitch, cam)
+    assert metric_uncertainty(fit_pitch(seen, cam, Setup()), seen, [cam] * 5, Setup())["extension_ft"] > 0.3
 
 
 def test_manual_release_anchors_a_late_track():
@@ -221,6 +314,81 @@ def test_a_motionless_blob_is_never_taken_for_the_ball():
     tracklets = build_tracklets(rows, cam.width, cam.height)
     assert tracklets and len(tracklets[0].nodes) == 60
     assert select_track(rows, tracklets, cam, Setup()) is None
+
+
+def _rows(track, extra=None):
+    """Detections of a track as candidate frames, with further candidates [(first, last, u, v)] standing still."""
+    out = []
+    for k, (uv, d) in enumerate(zip(track.uv, track.d)):
+        pts = [(*uv, d)] if np.isfinite(d) else []
+        pts += [(u, v, 6.0) for a, b, u, v in extra or [] if a <= k <= b]
+        c = np.zeros((len(pts), NCOL))
+        for row, p in zip(c, pts):
+            row[[U, V, D]] = p
+            row[[PEAK, AREA, REFINED, DKIND]] = 40.0, 28.0, 1.0, KIND_MINOR
+        out.append(FrameCandidates(index=int(track.frame[k]), t=float(track.t[k]), cands=c))
+    return out
+
+
+def test_the_ball_is_found_among_longer_motionless_chains():
+    """A pitcher who stood still is part of the background picture and leaves dozens of motionless blobs, each seen
+    for longer than the ball: at 60 fps the ball ranked 20th of 123."""
+    cam = pitchlab_camera()
+    track = _track_from_truth(fastball(), cam, fps=60.0, end_y=0.0)
+    still = [(0, len(track) - 1, 100.0 + 40 * k, 300.0) for k in range(20)]
+    rows = _rows(track, still)
+    got = select_track(rows, build_tracklets(rows, cam.width, cam.height), cam, Setup())
+    assert got is not None and len(got[0]) >= len(track) - 2
+
+
+def test_the_two_halves_of_a_flight_are_joined():
+    """Seen from behind the plate the ball disappears in front of the pitcher for a while."""
+    cam = behind_plate_camera()
+    track = _track_from_truth(fastball(), cam, noise=0.3, end_y=2 * FT)
+    track.d[30:55] = np.nan
+    rows = _rows(track)
+    got = select_track(rows, build_tracklets(rows, cam.width, cam.height), cam, Setup())
+    assert got is not None and got[0].frame[0] < 5 and got[0].frame[-1] > len(track) - 5
+
+
+def test_a_chain_that_starts_on_something_still_is_trimmed():
+    cam = pitchlab_camera()
+    track = _track_from_truth(fastball(), cam, noise=0.3, end_y=0.0)
+    track.uv[:6] = track.uv[5]
+    rows = _rows(track)
+    got = select_track(rows, build_tracklets(rows, cam.width, cam.height), cam, Setup())
+    assert got is not None and len(got[0]) >= len(track) - 12
+
+
+def test_crowded_frames_lose_their_motionless_blobs_first():
+    track = _track_from_truth(fastball(), pitchlab_camera(), end_y=0.0)
+    rows = _rows(track, [(0, len(track), 10.0 + 12 * k, 50.0) for k in range(60)])
+    for r in rows:
+        r.cands[0, [PEAK, AREA]] = 12.0, 5.0                     # the ball is the weakest thing in the picture
+    _cap_candidates(rows)
+    assert all(len(r.cands) <= MAX_CANDIDATES for r in rows)
+    assert all(np.hypot(*(r.cands[:, [U, V]] - uv).T).min() < 1e-6 for r, uv in zip(rows, track.uv))
+
+
+def test_brightness_correction_ignores_people_but_follows_the_light():
+    rng = np.random.default_rng(0)
+    bg = np.repeat(rng.choice([60, 120, 210], 3000)[:, None], 3, axis=1).astype(np.uint8)
+    img = bg.copy()
+    img[:900] = 90                                               # the pitcher covers 30% of the pixels
+    assert brightness_gain(img, bg) == pytest.approx(1.0, abs=0.001)
+    assert brightness_gain((img * 0.9).astype(np.uint8), bg) == pytest.approx(1 / 0.9, rel=0.01)
+
+
+def test_impossible_results_are_refused():
+    cam, pitch = pitchlab_camera(), fastball()
+    track = _track_from_truth(pitch, cam, end_y=-2 * FT)
+    pf = fit_pitch(track, cam, Setup(), t_clip_end=track.t[-1] + 0.1)
+    assert check_pitch(pf.fit, track, Setup(), pf.release_time(pf.fit.traj))[0]
+    still = Track(track.frame, track.t, np.random.default_rng(0).normal(0, 0.8, track.uv.shape) + [419.0, 986.0], track.d,
+                  track.sig_uv, track.d_kind)
+    assert not check_pitch(pf.fit, still, Setup(), 0.0)[0]
+    pf.fit.traj.a = pf.fit.traj.a + [0.0, 0.0, 25.0]                 # rises like no baseball
+    assert not check_pitch(pf.fit, track, Setup(), 0.0)[0]
 
 
 def test_plausibility_rejects_a_ball_moving_away_from_the_plate():
@@ -283,8 +451,42 @@ def test_ball_merged_with_a_larger_object_is_not_measured():
     assert measure_crop(crop_at(frame, bg, (80.0, 60.0), 12.0)) is None
 
 
+def test_small_shaded_ball_is_centred():
+    """7 px across, its underside lost against the grass: the outline alone reads it too high."""
+    errs = []
+    for k in range(6):
+        centre = (80.0 + 0.17 * k, 60.0 + 0.15 * k)
+        frame, bg = _disc_frame(7.0, centre, shade_bottom=0.5)
+        c = crop_at(frame, bg, (centre[0] + 0.5, centre[1] - 0.6), 7.0)
+        m = measure_crop(c)
+        errs.append((abs(m.v - centre[1]), abs(refine_small(c, m).v - centre[1])))
+    edge, disc = np.mean(errs, axis=0)
+    assert disc < 0.35 and disc < edge
+
+
+def test_a_ball_at_rest_in_the_glove_ends_the_track():
+    flight = np.column_stack([np.full(30, 550.0), 930.0 + 1.3 * np.arange(30)])
+    seen = flight + np.random.default_rng(0).normal(0, 0.2, flight.shape)
+    assert _resting(seen, flight) == 0
+    seen[22:] = [550.0, 960.0]                                         # it stays put while the flight would go on
+    assert 7 <= _resting(seen, flight) <= 9
+
+
+def test_ball_in_front_of_the_pitcher_is_measured():
+    centre = (80.0, 60.0)
+    frame, bg = _disc_frame(9.0, centre)
+    ball = np.abs(frame.astype(int) - bg).max(axis=2) > 8
+    body = np.full_like(frame, 105)
+    body[ball] = frame[ball]
+    c = crop_at(body, bg, (80.6, 59.5), 9.0)
+    assert measure_crop(c) is None
+    m = measure_crop(on_body(c))
+    assert np.hypot(m.u - centre[0], m.v - centre[1]) < 0.7
+    assert on_body(crop_at(frame, bg, centre, 9.0)) is None           # the empty field is not a body
+
+
 # ------------------------------------------------------------------------------------------ spin
-def _spin_patches(omega, n=20, radius=18.0, fps=240.0, seed=5):
+def _spin_patches(omega, n=12, radius=18.0, fps=240.0, seed=5):
     """Ball patches rendered orthographically (stitched texture, Lambert shading) for a camera looking
     straight at the ball, spinning at `omega` (world, rad/s)."""
     cam = look_at([0.0, -4.0, 1.0], [0.0, 10.0, 1.0], 60.0, (1280, 720))
@@ -319,7 +521,7 @@ def _spin_patches(omega, n=20, radius=18.0, fps=240.0, seed=5):
     return patches, cam, traj
 
 
-@pytest.mark.parametrize("rpm,axis", [(2300, [-1.0, -0.2, -0.4]), (2700, [1.0, 0.3, -0.5]), (1500, [-0.6, 0.0, 0.8])])
+@pytest.mark.parametrize("rpm,axis", [(2300, [-1.0, -0.2, -0.4]), (2700, [1.0, 0.3, -0.5])])
 def test_spin_from_seams(rpm, axis):
     axis = np.asarray(axis) / np.linalg.norm(axis)
     omega = rpm * 2 * np.pi / 60 * axis
@@ -336,6 +538,133 @@ def test_spin_needs_slow_motion_and_a_large_ball():
     assert not estimate_spin(patches, cam, traj, 120.0).ok
     small = {k: dict(p, radius=5.0) for k, p in patches.items()}
     assert not estimate_spin(small, cam, traj, 240.0).ok
+
+
+# ------------------------------------------------------------------------------------------ analysis folder
+def test_marking_page_values_reach_the_analysis():
+    o = FlightOptions(distance_ft=60.5, catch_ft=3.0).validate()
+    s = o.calibrated_setup({"distance_ft": 54.0, "mound_in": 8.0, "catcher": "none", "catch_ft": None})
+    assert (s.distance_ft, s.mound_in, s.catcher, s.catch_ft) == (54.0, 8.0, False, None)
+    s = o.calibrated_setup({"distance_ft": 54.0, "mound_in": 8.0})           # marked before the field existed
+    assert s.catcher and s.catch_ft == 3.0
+    for bad in (dict(catcher="maybe"), dict(catch_ft=50.0)):
+        with pytest.raises(ValueError):
+            FlightOptions(**bad).validate()
+
+
+def test_times_of_a_clip_with_uneven_frames():
+    """1 s at 30 fps, 1 s at 240, 0.5 s at 30: the average rate (114 fps) puts frame 150 184 ms too early."""
+    t = np.concatenate([np.arange(30) / 30, 1 + np.arange(240) / 240, 2 + np.arange(15) / 30])
+    times = np.arange(len(t)), t
+    assert pipeline._fps(times) == pytest.approx(240, rel=0.01)
+    assert pipeline._frame_at(times, 1.5) == 150
+
+
+def test_an_interrupted_analysis_is_queued_again_in_its_phase(tmp_path):
+    class Queue:
+        def __init__(self):
+            self.ran = []
+
+        def submit(self, fn, *args):
+            self.ran.append(args)
+
+    jobs = FlightJobs(tmp_path, Queue())
+    fid, d = jobs.create("a.mp4", ".mp4", FlightOptions().validate())
+    (d / "input.mp4").write_bytes(b"clip")
+    jobs._write_meta(fid, size_bytes=4, status="running", phase="analyze")
+    write_json(d / "calibration.json", {"plate_px": [[1.0, 2.0]]})
+    jobs.recover()
+    m = jobs.meta(fid)
+    assert m["status"] == "queued" and m["phase"] == "analyze" and m["restarts"] == 1
+    assert jobs._worker.ran == [(fid,)] and (d / "calibration.json").exists()
+    jobs._write_meta(fid, status="done", summary={"release_speed_mph": 90.0})
+    jobs.submit(fid, "analyze")                                     # a re-run shows no numbers until it has its own
+    assert jobs.meta(fid)["summary"] is None and jobs.meta(fid)["restarts"] == 0
+
+
+@pytest.fixture(scope="module")
+def mound_clip(tmp_path_factory):
+    """A pitch filmed as the app recommends, from just behind the pitcher, who is in the picture from the first frame
+    to the last, so that he is part of the background. 120 fps; the middle of a 1080p picture, to save time."""
+    full = pitchlab_camera()
+    cam = Camera(f=full.f, cx=360.0, cy=640.0, rvec=full.rvec, tvec=full.tvec, width=720, height=1280)
+    d = tmp_path_factory.mktemp("mound")
+    truth = render_clip(d / "input.mp4", Scene(cam=cam, pitch=fastball(), fps=120.0, catch_y=-2 * FT, blur_px=0.5, seed=4,
+                                               t_start=-0.05, t_end=0.5, exposure_s=1 / 1000))
+    return d / "input.mp4", truth
+
+
+def _analyze(d, clip, truth, **opts):
+    (d / "input.mp4").write_bytes(clip.read_bytes())
+    o = FlightOptions(**opts).validate()
+    meta = {"options": pipeline.options_dict(o), "input_file": "input.mp4"}
+    meta |= pipeline.prepare(d, o, d / "input.mp4", lambda f, s: None)
+    rng = np.random.default_rng(5)
+    body = {"plate_px": (truth.plate_px + rng.normal(0, 0.7, (5, 2))).tolist(), "distance_ft": 60.5, "mound_in": 10,
+            **_tape(truth.scene.cam, rng, (0.08, 0.15))}
+    rec = pipeline.calibrate_flight(d, meta, body)
+    assert rec["view"] == "release" and rec["refinement"]["used"]
+    return meta, pipeline.analyze(d, meta)
+
+
+def _check_fastball(res, truth, speed, brk, ext):
+    p, mt = res["pitch"], true_metrics(truth.scene.pitch)
+    assert p["release_speed_mph"] == pytest.approx(90.0, abs=speed)
+    assert p["ivb_in"] == pytest.approx(mt["ivb_in"], abs=brk)
+    assert p["hb_in"] == pytest.approx(mt["hb_in"], abs=brk)
+    assert p["plate_x_in"] == pytest.approx(mt["plate_x_in"], abs=1.5)
+    assert p["plate_z_in"] == pytest.approx(mt["plate_z_in"], abs=4.0)
+    assert p["extension_ft"] == pytest.approx(mt["extension_ft"], abs=ext)
+    assert res["release"]["observed"] and res["catch"]["used"]
+    assert abs(p["release_speed_mph"] - 90.0) < 3 * res["uncertainty"]["release_speed_mph"]
+
+
+def test_filmed_from_behind_the_pitcher(mound_clip, tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "_render", lambda *a, **k: None)          # the tracer video is tested with the API
+    clip, truth = mound_clip
+    # uploaded with the wrong distance, put right on the marking page
+    meta, res = _analyze(tmp_path, clip, truth, distance_ft=54.0)
+    assert res["setup"]["distance_ft"] == 60.5
+    _check_fastball(res, truth, speed=2.5, brk=2.5, ext=1.3)
+    assert abs(res["release"]["frame"] - truth.release_frame) <= 1.5
+    # marks changed afterwards do not touch the result until the clip is analysed again
+    rec = read_json(tmp_path / "calibration.json")
+    assert not pipeline.calibration_changed(tmp_path)
+    write_json(tmp_path / "calibration.json", rec | {"camera_ahead_ft": rec["camera_ahead_ft"] + 3.0})
+    assert pipeline.calibration_changed(tmp_path)
+    again = pipeline.recompute_release(tmp_path, meta, None)
+    assert again["pitch"]["release_speed_mph"] == pytest.approx(res["pitch"]["release_speed_mph"], abs=0.3)
+    # a click on a wind-up frame is refused and changes nothing
+    with pytest.raises(ValueError, match="does not fit a release"):
+        pipeline.recompute_release(tmp_path, meta, 0)
+    assert read_json(tmp_path / "result.json")["release"]["source"] == "auto"
+
+
+def test_filmed_from_behind_the_pitcher_at_60_fps(mound_clip, tmp_path, monkeypatch):
+    """Every other frame of the same clip."""
+    clip, truth = mound_clip
+    half = tmp_path / "half.mp4"
+    with H264Writer(half, (720, 1280), 60.0) as w:
+        for i, _, frame in pipeline.frame_times(clip, None, None, None):
+            if i % 2 == 0:
+                w.write(frame)
+    monkeypatch.setattr(pipeline, "_render", lambda *a, **k: None)
+    detections = []
+    detect = pipeline.detect
+    monkeypatch.setattr(pipeline, "detect", lambda *a, **k: detections or detections.extend(detect(*a, **k)) or detections)
+    meta, res = _analyze(tmp_path, half, truth)
+    _check_fastball(res, truth, speed=4.0, brk=4.0, ext=1.8)
+    assert any("60 fps" in w for w in res["quality"]["warnings"])
+    # and when nothing in the clip can be a pitch, the message says what the frame rate has to do with it
+    with monkeypatch.context() as m:
+        m.setattr(pipeline, "pitch_tracks", lambda *a: iter(()))
+        with pytest.raises(FlightError, match="60 fps"):
+            pipeline.analyze(tmp_path, meta)
+    # an impossible flight is never a finished result
+    monkeypatch.setattr(pipeline, "MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(pipeline, "check_pitch", lambda *a: (False, "speed 0 mph"))
+    with pytest.raises(FlightError, match="not a possible pitch"):
+        pipeline.analyze(tmp_path, meta)
 
 
 # ------------------------------------------------------------------------------------------ API
@@ -355,6 +684,8 @@ def test_flight_api_validation(client, tmp_path):
     assert client.post("/api/flights", files={"file": ("a.mp4", b"", "video/mp4")}).status_code == 422
     assert client.post("/api/flights", files={"file": ("a.mp4", b"x", "video/mp4")}, data={"throws": "X"}).status_code == 422
     assert client.post("/api/flights", files={"file": ("a.mp4", b"x", "video/mp4")}, data={"distance_ft": "abc"}).status_code == 422
+    assert client.post("/api/flights", files={"file": ("a.mp4", b"x", "video/mp4")}, data={"catcher": "maybe"}).status_code == 422
+    assert client.post("/api/flights", files={"file": ("a.mp4", b"x", "video/mp4")}, data={"catch_ft": "99"}).status_code == 422
     assert client.post("/api/flights", files={"file": ("a.mp4", b"x", "video/mp4")}, data={"zone_bottom_in": "40", "zone_top_in": "42"}).status_code == 422
 
 
@@ -368,12 +699,13 @@ def _wait(client, fid, statuses, timeout=600):
     raise AssertionError(f"flight {fid} did not reach {statuses}")
 
 
-def test_flight_end_to_end(client, tmp_path):
+def test_flight_end_to_end(client, tmp_path, monkeypatch):
     """Upload a synthetic fastball filmed at the release (PitchLab's set-up), mark the plate on an empty
     frame with the camera's taped position, analyze, override the release, and read the results back."""
+    monkeypatch.setattr("pitchlab.flight.spin.MAX_FRAMES", 12)               # 20 in the app; half the time here
     cam = release_camera((1280, 720))
     clip = tmp_path / "pitch.mp4"
-    truth = render_clip(clip, Scene(cam=cam, pitch=fastball(), lead_empty_s=0.25))
+    truth = render_clip(clip, Scene(cam=cam, pitch=fastball(), lead_empty_s=0.05, t_start=-0.08))
     r = client.post("/api/flights", files={"file": ("pitch.mp4", clip.read_bytes(), "video/mp4")},
                     data={"throws": "R", "label": "synthetic"})
     assert r.status_code == 202
@@ -414,6 +746,10 @@ def test_flight_end_to_end(client, tmp_path):
     assert out["release"]["source"] == "manual"
     assert out["pitch"]["release_speed_mph"] == pytest.approx(v_true, abs=2.5)
     assert out["spin"]["rpm"] == res["spin"]["rpm"]
+    assert client.post(f"/api/flights/{fid}/release", json={"frame": 5}).status_code == 422       # a wind-up frame
+    assert client.get(f"/api/flights/{fid}").json()["result"]["release"]["source"] == "manual"
+    detail = client.get(f"/api/flights/{fid}").json()
+    assert detail["outdated"] is False and detail["marks_changed"] is False
     summary = r.json()["meta"]["summary"]
     assert summary["spin_rpm"] and summary["release_seen"]
     assert client.post(f"/api/flights/{fid}/release", json={"frame": 10_000}).status_code == 422

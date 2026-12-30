@@ -84,9 +84,9 @@ RULES: tuple[Rule, ...] = (
          "Max external rotation (layback) is {value}. This is often a mobility limit rather than a timing issue.",
          "Have shoulder external rotation and thoracic extension range checked by a qualified professional."),
     Rule("stride_angle", "high", 90, "note", "Closed (cross-body) stride",
-         "The stride lands {value} closed of the line to home.", "Check landing direction with a line on the mound."),
+         "The stride lands {size} closed of the line to home.", "Check landing direction with a line on the mound."),
     Rule("stride_angle", "low", 10, "note", "Open stride",
-         "The stride lands {value} open of the line to home.", "Check landing direction with a line on the mound."),
+         "The stride lands {size} open of the line to home.", "Check landing direction with a line on the mound."),
     # strengths
     Rule("hip_shoulder_sep_fp", "high", 75, "strength", "Good hip-shoulder separation at foot plant",
          "Separation at foot plant is {value}."),
@@ -129,6 +129,8 @@ def findings(metrics: list[dict]) -> list[dict]:
             continue
         if any(r in fired for r in rule.requires_not):
             continue
+        if rule.metric == "stride_angle" and (m["value"] > 0) != (rule.direction == "high"):
+            continue            # "closed" and "open" are the sign, not only the rank
         p = m["percentile"]
         if (rule.direction == "low" and p >= rule.threshold) or (rule.direction == "high" and p <= rule.threshold):
             continue
@@ -136,7 +138,7 @@ def findings(metrics: list[dict]) -> list[dict]:
         vcorr = f" (r = {vc:+.2f} with pitch speed)" if vc is not None and abs(vc) >= 0.15 else ""
         f = {
             "kind": rule.kind, "metric": rule.metric, "title": rule.title,
-            "detail": rule.why.format(value=_fmt(m), vcorr=vcorr) + f" That is the {ordinal(p)} percentile of the reference group.",
+            "detail": rule.why.format(value=_fmt(m), size=_fmt(m | {"value": abs(m["value"])}), vcorr=vcorr) + f" That is the {ordinal(p)} percentile of the reference group.",
             "cue": rule.cue, "percentile": p, "rating": m["rating"],
             "severity": abs(p - 50.0) * (1.0 if m["rating"] == "high" else 0.8),
         }

@@ -81,11 +81,23 @@ def mirror_y(pos: np.ndarray) -> np.ndarray:
     return out
 
 
-def leg_length_projected(hip_r, knee_r, ankle_r, hip_l, knee_l, ankle_l) -> float:
-    """Leg length from 2D (projected) joint tracks: the 90th percentile over frames of thigh + shank,
-    i.e. the least foreshortened views. Used for image tracks and their simulated counterparts."""
+SCALE_WINDOW_S = (0.6, 0.1)     # seconds before / after contact over which the image leg length is measured
+
+
+def scale_window(t: np.ndarray, contact_t: float) -> np.ndarray:
+    """(T,) mask of the frames that set the image scale: a fixed stretch around the swing. Over the whole clip
+    the scale would depend on how it was cut - a long stance on bent knees shrinks it, and with it every
+    stride length grows by up to 20 percentile points."""
+    return (t >= contact_t - SCALE_WINDOW_S[0]) & (t <= contact_t + SCALE_WINDOW_S[1])
+
+
+def leg_length_projected(hip_r, knee_r, ankle_r, hip_l, knee_l, ankle_l, sel: np.ndarray | None = None) -> float:
+    """Leg length from 2D (projected) joint tracks: the 90th percentile of thigh + shank over the frames `sel`
+    (scale_window; default all), i.e. the least foreshortened views. Used for image tracks and their simulated
+    counterparts."""
     def seg(a, b):
-        return np.linalg.norm(np.asarray(a) - np.asarray(b), axis=-1)
+        d = np.linalg.norm(np.asarray(a) - np.asarray(b), axis=-1)
+        return d if sel is None else d[sel]
     vals = np.concatenate([seg(hip_r, knee_r) + seg(knee_r, ankle_r), seg(hip_l, knee_l) + seg(knee_l, ankle_l)])
     vals = vals[np.isfinite(vals)]
     if vals.size == 0:

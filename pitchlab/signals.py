@@ -48,12 +48,31 @@ def max_gap_s(fps: float) -> float:
     return max(0.1, 3.0 / fps)
 
 
-def lowpass(x: np.ndarray, fs: float, cutoff_hz: float) -> np.ndarray:
+UNEVEN_DT = 1.5     # longest frame interval / the median one above which a clip counts as unevenly sampled
+
+
+def lowpass(x: np.ndarray, fs: float, cutoff_hz: float, t: np.ndarray | None = None) -> np.ndarray:
     """Zero-phase 4th-order Butterworth low-pass along axis 0 (a 2nd-order design run forward and
     backward). NaN segments are bridged by interpolation for filtering and restored afterwards. The
-    cut-off is clamped to 0.8 x Nyquist for low frame rates."""
+    cut-off is clamped to 0.8 x Nyquist for low frame rates. With the sample times `t` of a variable-frame-rate
+    clip the filter runs on an even time grid instead, so the cut-off is the same in Hz throughout."""
     x = np.asarray(x, dtype=float)
     n = x.shape[0]
+    if t is not None and n >= MIN_FILTER_SAMPLES:
+        dt = np.diff(t)
+        if dt.max() > UNEVEN_DT * np.median(dt):
+            step = max(float(np.percentile(dt, 10)), 1e-3)
+            grid = np.arange(t[0], t[-1] + step / 2, step)
+            flat = x.reshape(n, -1)
+            out = np.full_like(flat, np.nan)
+            for c in range(flat.shape[1]):
+                ok = np.isfinite(flat[:, c])
+                if ok.sum() < MIN_FILTER_SAMPLES:
+                    out[:, c] = flat[:, c]
+                    continue
+                smooth = lowpass(np.interp(grid, t[ok], flat[ok, c]), 1.0 / step, cutoff_hz)
+                out[ok, c] = np.interp(t[ok], grid, smooth)
+            return out.reshape(x.shape)
     if n < MIN_FILTER_SAMPLES:
         return x.copy()
     nyq = fs / 2.0
@@ -75,13 +94,13 @@ def lowpass(x: np.ndarray, fs: float, cutoff_hz: float) -> np.ndarray:
     return out.reshape(x.shape)
 
 
-def smooth_skeleton(pos: np.ndarray, fs: float) -> np.ndarray:
+def smooth_skeleton(pos: np.ndarray, fs: float, t: np.ndarray | None = None) -> np.ndarray:
     """Low-pass a (T, 12, 3) canonical skeleton: arm joints at CUTOFF_ARM_HZ, the rest at CUTOFF_BODY_HZ."""
     from .skeleton import ARM_JOINTS, J
 
-    out = lowpass(pos, fs, CUTOFF_BODY_HZ)
+    out = lowpass(pos, fs, CUTOFF_BODY_HZ, t)
     arm = [J[n] for n in ARM_JOINTS]
-    out[:, arm] = lowpass(pos[:, arm], fs, CUTOFF_ARM_HZ)
+    out[:, arm] = lowpass(pos[:, arm], fs, CUTOFF_ARM_HZ, t)
     return out
 
 

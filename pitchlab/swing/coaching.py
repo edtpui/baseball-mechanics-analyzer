@@ -25,32 +25,39 @@ class Rule:
     why: str
     cue: str = ""
     requires_not: tuple[str, ...] = ()   # skip if one of these findings already fired
+    only: str = ""                       # "positive" | "negative": the text is only true for values of that sign
+    words: tuple[str, str] | None = None # what {value} reads as when it is positive (or zero) / negative
 
 
 RULES: tuple[Rule, ...] = (
-    Rule("hip_shoulder_sep_fp", "low", 25, "priority", "Hips and shoulders turning together",
-         "At foot plant the hips are only {value} ahead of the shoulders. Hips that start before the shoulders "
-         "stretch the trunk and let it rotate harder; in the Driveline sample, hitters with more separation "
-         "here swung faster{vcorr}.",
-         "Let the front hip start to open as the front foot lands while the chest stays closed. Drills: "
-         "step-and-hold tee swings (land, feel the hips start, then swing), med-ball hip-lead scoop throws."),
     Rule("max_hip_shoulder_sep", "low", 20, "priority", "Limited peak hip-shoulder separation",
-         "The largest gap between hip and shoulder rotation through the swing is {value}{vcorr}.",
-         "Same theme: hips first, shoulders late. Rotational med-ball throws from a stride position, "
-         "separation tee work with a pause at foot plant.",
-         requires_not=("hip_shoulder_sep_fp",)),
+         "The largest gap between hip and shoulder rotation through the swing is {value}{vcorr}. Hips that start "
+         "before the shoulders stretch the trunk and let it rotate harder.",
+         "Hips first, shoulders late. Rotational med-ball throws from a stride position, separation tee work "
+         "with a pause at foot plant."),
+    # a note, not a priority: in the Driveline sample separation at this instant does not go with bat speed
+    Rule("hip_shoulder_sep_fp", "low", 25, "note", "Hips and shoulders turning together",
+         "At foot plant the hips are {value} the shoulders{vcorr}.",
+         "Let the front hip start to open as the front foot lands while the chest stays closed. Drills: "
+         "step-and-hold tee swings (land, feel the hips start, then swing), med-ball hip-lead scoop throws.",
+         requires_not=("max_hip_shoulder_sep",), words=("{abs} ahead of", "{abs} behind")),
     Rule("torso_rotation_fp", "high", 80, "priority", "Shoulders opening early",
          "The shoulders have already turned {value} toward the pitcher at foot plant, more than most of the "
          "reference group. Opening early leaks the rotation the hips create and pulls the barrel off the "
          "ball's path, especially on outer-half pitches.",
          "Keep the front shoulder closed until the front foot is down. Drills: opposite-field tee work, "
-         "front-toss to the outer half, 'show the back pocket' feel in the stride."),
+         "front-toss to the outer half, 'show the back pocket' feel in the stride.", only="positive"),
+    Rule("torso_rotation_fp", "high", 80, "note", "Shoulders less closed than most at foot plant",
+         "The shoulders are still {abs} closed at foot plant, less than most hitters in the reference group.",
+         "Not a fault by itself; check that the front shoulder stays in until the front foot is down.",
+         only="negative"),
     Rule("lead_knee_extension", "low", 25, "priority", "Front leg not bracing",
-         "Between foot plant and contact the front knee changes by {value} (positive = straightening). A "
+         "Between foot plant and contact the front knee {value}. A "
          "front leg that firms up turns the forward move into rotation; a knee that keeps bending absorbs "
          "it{vcorr}.",
          "Land on a flexed front knee, then push it straight into the ground as the hips turn. Drills: "
-         "front-leg 'post up' swings, step-and-brace med-ball throws."),
+         "front-leg 'post up' swings, step-and-brace med-ball throws.",
+         words=("straightens by only {abs}", "bends a further {abs}")),
     Rule("lead_knee_flexion_contact", "high", 85, "note", "Soft front knee at contact",
          "The front knee is still bent {value} at contact.",
          "Check that the front side firms up through contact.", requires_not=("lead_knee_extension",)),
@@ -78,30 +85,34 @@ RULES: tuple[Rule, ...] = (
          "Check head height from stance to contact on the overlay video."),
     Rule("stride_angle", "high", 90, "note", "Closed stride",
          "The stride lands {value} toward the plate from the line to the pitcher.",
-         "A closed landing can block the hips; check it against a line drawn toward the pitcher."),
+         "A closed landing can block the hips; check it against a line drawn toward the pitcher.", only="positive"),
     Rule("stride_angle", "low", 10, "note", "Open stride",
-         "The stride lands {value} away from the plate ('in the bucket').",
-         "An open landing can pull the front side out early; check it against a line drawn toward the pitcher."),
+         "The stride lands {abs} away from the plate ('in the bucket').",
+         "An open landing can pull the front side out early; check it against a line drawn toward the pitcher.",
+         only="negative"),
     Rule("torso_rotation_load", "low", 10, "note", "Large shoulder coil in the load",
-         "At maximum hip coil the shoulders are turned {value} toward the catcher, more than almost everyone in "
+         "At maximum hip coil the shoulders are turned {abs} toward the catcher, more than almost everyone in "
          "the reference group.",
-         "A deep coil is fine if the barrel still arrives on time; if it does not, quiet the shoulder turn-in."),
+         "A deep coil is fine if the barrel still arrives on time; if it does not, quiet the shoulder turn-in.",
+         only="negative"),
     Rule("pelvis_rotation_load", "high", 90, "note", "Little hip coil in the load",
-         "At maximum coil the pelvis is turned only {value} (0 = square to the plate).",
-         "Some coil of the front hip in the stride lets the hips build speed over a longer path."),
+         "At maximum coil the pelvis is {value} (0 = square to the plate).",
+         "Some coil of the front hip in the stride lets the hips build speed over a longer path.",
+         words=("already {abs} open toward the pitcher", "turned only {abs} toward the catcher")),
     Rule("trunk_flexion_load", "low", 10, "note", "Upright posture in the load",
-         "The trunk is bent forward only {value} toward the plate at maximum coil.",
-         "A little more hinge at the hips gives the side bend room to work."),
+         "The trunk is {value} the plate at maximum coil.",
+         "A little more hinge at the hips gives the side bend room to work.",
+         words=("bent forward only {abs} toward", "leaning {abs} away from")),
     Rule("max_hand_speed", "low", 15, "note", "Low hand speed",
          "Peak hand speed is {value}.",
          "Hand speed follows from the body: work on the priorities above before chasing it directly."),
     # strengths
     Rule("hip_shoulder_sep_fp", "high", 75, "strength", "Good hip-shoulder separation at foot plant",
-         "Separation at foot plant is {value}."),
+         "Separation at foot plant is {value}.", only="positive"),
     Rule("max_hip_shoulder_sep", "high", 75, "strength", "Large peak separation", "Peak separation is {value}."),
     Rule("max_pelvis_rot_velo", "high", 75, "strength", "Fast hip rotation", "Peak pelvis rotation speed is {value}."),
     Rule("lead_knee_extension", "high", 75, "strength", "Firm front-leg brace",
-         "The front knee straightens by {value} from foot plant to contact."),
+         "The front knee straightens by {value} from foot plant to contact.", only="positive"),
     Rule("max_pelvis_fwd_velo", "high", 75, "strength", "Strong forward move",
          "The pelvis reaches {value} toward the pitcher."),
     Rule("max_trunk_lateral", "high", 75, "strength", "Good side bend", "Peak side bend is {value}."),
@@ -143,11 +154,15 @@ def findings(metrics: list[dict]) -> list[dict]:
         p = m["percentile"]
         if (rule.direction == "low" and p >= rule.threshold) or (rule.direction == "high" and p <= rule.threshold):
             continue
+        if rule.only and (rule.only == "positive") != (m["value"] > 0):
+            continue
+        size = _fmt(m | {"value": abs(m["value"])})
+        value = _fmt(m) if rule.words is None else rule.words[m["value"] < 0].format(abs=size)
         bc = m.get("bat_speed_correlation")
         vcorr = f" (r = {bc:+.2f} with bat speed)" if bc is not None and abs(bc) >= 0.15 else ""
         f = {
             "kind": rule.kind, "metric": rule.metric, "title": rule.title,
-            "detail": rule.why.format(value=_fmt(m), vcorr=vcorr) + f" That is the {ordinal(p)} percentile of the reference group.",
+            "detail": rule.why.format(value=value, abs=size, vcorr=vcorr) + f" That is the {ordinal(p)} percentile of the reference group.",
             "cue": rule.cue, "percentile": p, "rating": m["rating"],
             "severity": abs(p - 50.0) * (1.0 if m["rating"] == "high" else 0.8),
         }

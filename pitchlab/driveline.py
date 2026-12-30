@@ -13,7 +13,9 @@ import pandas as pd
 
 from .config import DRIVELINE_DIR
 from .kinematics import Motion
+from . import motion_prior
 from .signals import fill_gaps, lowpass, max_gap_s, resample, smooth_skeleton
+from .tracking import JOINT_SD, median3
 from .skeleton import DRIVELINE_COLUMNS, J, JOINTS, leg_length, leg_length_projected, mirror_y
 
 EVENT_COLUMNS = {"pkh": "pkh_time", "fc10": "fp_10_time", "fp": "fp_100_time",
@@ -160,9 +162,10 @@ def clean_motion(tr: Trial, view: str = "side") -> Motion:
                   heading_known=True, fps=1.0 / float(np.median(np.diff(tr.t))))
 
 
-# Chance that the throwing arm is blurred out of tracking for 1-4 frames around release, by frame rate
-# (on a real 60 fps clip MediaPipe lost the arm for 3 frames and mislabelled a 4th).
-ARM_DROPOUT_P = {240: 0.1, 120: 0.35, 60: 0.7}
+# Chance that the throwing arm is blurred out of tracking around release, by frame rate, and for how long (on two
+# real 60 fps clips MediaPipe lost the arm for 4 frames, and from layback until 0.2 s after release).
+ARM_DROPOUT_P = {240: 0.1, 120: 0.35, 60: 0.7, 30: 0.9}
+ARM_DROPOUT_S = (0.015, 0.12)
 
 
 def arm_dropout_p(fps: float) -> float:
@@ -171,12 +174,13 @@ def arm_dropout_p(fps: float) -> float:
 
 def simulate_video(tr: Trial, fps: float, noise_scale: float, rng: np.random.Generator,
                    heading_known: bool = True, view: str = "side", camera: Camera | str = "random",
-                   dropout_p: float = 0.0) -> Motion:
+                   dropout_p: float = 0.0, prior: "motion_prior.MotionPrior | None" = None) -> Motion:
     """Resample to `fps`, add per-frame and slowly drifting joint noise, then smooth exactly like the
     video pipeline does; tracks are what a camera at `view` records ("random" draws a realistic
     tripod position, "nominal" uses NOMINAL_CAMERAS). With probability `dropout_p` the throwing elbow
-    and wrist go missing for 1-4 frames between layback and just after release and are bridged by
-    interpolation, as blurred frames are in the video pipeline."""
+    and wrist go missing for a while from somewhere between layback and release. With a motion `prior` (which must
+    not have seen this athlete) they are reconstructed, and release is located, as in the video pipeline; without
+    one short gaps are bridged by interpolation."""
     t_new = np.arange(tr.t[0], tr.t[-1], 1.0 / fps)
     pos = resample(tr.pos, tr.t, t_new)
     sig = np.array([NOISE_SIGMA_M[j] for j in JOINTS]) * noise_scale
@@ -189,16 +193,10 @@ def simulate_video(tr: Trial, fps: float, noise_scale: float, rng: np.random.Gen
     if dropout_p > 0 and np.isfinite(mer_t) and np.isfinite(br_t) and rng.random() < dropout_p:
         i_mer = int(np.argmin(np.abs(t_new - mer_t)))
         i_br = int(np.argmin(np.abs(t_new - br_t)))
-        length = int(rng.integers(1, 5))
-        start = int(rng.integers(max(0, i_mer - 1), max(i_mer, i_br + 2 - length) + 1))
+        length = max(1, int(round(rng.uniform(*ARM_DROPOUT_S) * fps)))
+        start = int(rng.integers(max(0, i_mer - 1), max(i_mer, i_br + 1) + 1))
         arm_valid[start:start + length] = False
         noisy[np.ix_(~arm_valid, [J["t_elbow"], J["t_wrist"]])] = np.nan
-        noisy = fill_gaps(noisy, t_new, max_gap_s(fps))
-    # MediaPipe's 3D landmarks are pelvis-centred per frame before the app filters them; with different
-    # arm/body cut-offs that order matters (release timing), so the simulation centres first as well.
-    mid_hip = (noisy[:, J["r_hip"]] + noisy[:, J["l_hip"]]) / 2.0
-    centred = smooth_skeleton(noisy - mid_hip[:, None, :], fps)
-    smooth = smooth_skeleton(noisy, fps)          # absolute positions -> camera tracks
     if view == "3d":
         cam = None
     elif camera == "random":
@@ -207,9 +205,40 @@ def simulate_video(tr: Trial, fps: float, noise_scale: float, rng: np.random.Gen
         cam = NOMINAL_CAMERAS[view]
     else:
         cam = camera
+    noisy = median3(noisy)
+    event_hint, hand_timing = None, True
+    if prior is not None and cam is not None:
+        guess = (br_t if np.isfinite(br_t) else float(t_new[-1]) - 0.2) + rng.uniform(-0.05, 0.05)
+        noisy, event_hint, yaw = _reconstruct_arm(noisy, arm_valid, t_new, cam, prior, guess)
+        hand_timing = event_hint is None or abs(yaw) <= 12.0
+    noisy = fill_gaps(noisy, t_new, max_gap_s(fps))
+    # MediaPipe's 3D landmarks are pelvis-centred per frame before the app filters them; with different
+    # arm/body cut-offs that order matters (release timing), so the simulation centres first as well.
+    mid_hip = (noisy[:, J["r_hip"]] + noisy[:, J["l_hip"]]) / 2.0
+    centred = smooth_skeleton(noisy - mid_hip[:, None, :], fps)
+    smooth = smooth_skeleton(noisy, fps)          # absolute positions -> camera tracks
     track, up, fwd, scale = view_track(smooth, view, cam)
     return Motion(t=t_new, pos=centred, track=track, track_up=up, track_forward=fwd, track_scale=scale,
-                  heading_known=heading_known, fps=fps, arm_valid=arm_valid)
+                  heading_known=heading_known, fps=fps, arm_valid=arm_valid, event_hint=event_hint, hand_timing=hand_timing)
+
+
+def _reconstruct_arm(pos: np.ndarray, arm_valid: np.ndarray, t: np.ndarray, cam: Camera, prior, guess: float):
+    """What tracking.reconstruct does to a video, on simulated joints: (filled positions, release time, camera yaw),
+    or the input with None when the prior does not explain the motion."""
+    mid = (pos[:, J["r_hip"]] + pos[:, J["l_hip"]]) / 2.0
+    centre_x = float(np.nanmean(mid[:, 0]))
+    legs = (_project(pos[:, J[n]], cam, centre_x) for n in ("r_hip", "r_knee", "r_ankle", "l_hip", "l_knee", "l_ankle"))
+    seen = (_project(pos, cam, centre_x) - _project(mid, cam, centre_x)[:, None]) / leg_length_projected(*legs)
+    fit = motion_prior.fit(prior, t, seen[None], np.broadcast_to(JOINT_SD, (1,) + seen.shape[:2]), False, guess, 0.1)
+    if fit is None or not fit.reliable:
+        return pos, None, 0.0
+    leg = leg_length(pos)
+    out = pos.copy()
+    lost = ~arm_valid & fit.inside
+    for j in (J["t_elbow"], J["t_wrist"]):
+        rel = np.where(arm_valid[:, None], (pos[:, j] - mid) / leg, np.nan)
+        out[lost, j] = (motion_prior.carry_residual(t, rel, fit.pred3[:, j], prior_sd=0.15) * leg + mid)[lost]
+    return out, fit.event_t, fit.yaw_deg
 
 
 def true_event_indices(tr: Trial, t: np.ndarray) -> dict[str, int | None]:

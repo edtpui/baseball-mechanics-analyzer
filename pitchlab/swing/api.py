@@ -7,14 +7,15 @@ from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import MAX_UPLOAD_MB
 from ..jobs import NotFound
+from ..storage import read_json
 from ..video_io import ALLOWED_EXTENSIONS
 from .coaching import LLMUnavailable, claude_report
 from .jobs import SwingJobs
-from .pipeline import Options, read_json, recompute_with_events, write_json
+from .pipeline import Options, recompute_with_events
 from .reference import ReferenceMissing, get_reference
 
 KEYFRAME_RE = re.compile(r"^(lift|load|fp|contact)\.jpg$")
@@ -27,6 +28,21 @@ class EventEdit(BaseModel):
     fp: int | None = Field(default=None, ge=0)
     contact: int | None = Field(default=None, ge=0)
 
+
+class Rerun(BaseModel):
+    """Options to change for a re-run; the ones left out keep their value, null clears one."""
+    model_config = ConfigDict(extra="forbid")
+    bats: str | None = None
+    alignment: str | None = None
+    model: str | None = None
+    capture_fps: float | None = None
+    trim_start_s: float | None = None
+    trim_end_s: float | None = None
+    height_cm: float | None = None
+    weight_kg: float | None = None
+    bat_speed_mph: float | None = None
+    level: str | None = None
+    label: str | None = None
 
 def _num(v: str | None) -> float | None:
     if v is None or str(v).strip() == "":
@@ -64,7 +80,7 @@ def make_router(jobs: SwingJobs) -> APIRouter:
 
     @r.get("")
     def list_swings() -> list[dict]:
-        return jobs.list()
+        return [m | {"outdated": jobs.outdated(m)} for m in jobs.list()]
 
     @r.post("", status_code=202)
     async def create_swing(
@@ -108,9 +124,7 @@ def make_router(jobs: SwingJobs) -> APIRouter:
             raise
         finally:
             await file.close()
-        meta = read_json(d / "meta.json")
-        meta["size_bytes"] = written
-        write_json(d / "meta.json", meta)
+        jobs._write_meta(swing_id, size_bytes=written)
         jobs.submit(swing_id)
         return {"id": swing_id}
 
@@ -121,6 +135,7 @@ def make_router(jobs: SwingJobs) -> APIRouter:
         rp = jobs.path(swing_id) / "result.json"
         if meta.get("status") == "done" and rp.exists():
             out["result"] = read_json(rp)
+            out["outdated"] = jobs.outdated(meta, out["result"])
         return out
 
     @r.delete("/{swing_id}", status_code=204)
@@ -133,32 +148,56 @@ def make_router(jobs: SwingJobs) -> APIRouter:
 
     @r.post("/{swing_id}/events")
     def edit_events(swing_id: str, body: EventEdit) -> dict:
+        meta_or_404(swing_id)
+        with jobs.lock(swing_id):
+            meta = meta_or_404(swing_id)
+            if meta.get("status") != "done":
+                raise HTTPException(409, "analysis is not finished")
+            d = jobs.path(swing_id)
+            outdated = jobs.outdated(meta, read_json(d / "result.json"))
+            try:
+                result = recompute_with_events(d, Options.from_dict(meta["options"]), d / meta["input_file"],
+                                               body.model_dump())
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            jobs.update_summary(swing_id, result)
+            if outdated:                            # the new numbers still stand on the old version's pose estimation
+                jobs._write_meta(swing_id, old_pose=True)
+            return {"meta": jobs.meta(swing_id), "result": result, "outdated": outdated}
+
+    @r.post("/{swing_id}/rerun", status_code=202)
+    def rerun(swing_id: str, body: Rerun | None = None) -> dict:
+        """Analyse the stored clip again, e.g. with the real capture rate, or after an update of the app. Event
+        corrections and the Claude report belong to the old run and are discarded."""
         meta = meta_or_404(swing_id)
-        if meta.get("status") != "done":
-            raise HTTPException(409, "analysis is not finished")
-        d = jobs.path(swing_id)
+        changes = body.model_dump(exclude_unset=True) if body else {}
+        for k in ("bats", "alignment", "model"):
+            if changes.get(k, "") is None:          # these have no "not given" value
+                del changes[k]
         try:
-            result = recompute_with_events(d, Options.from_dict(meta["options"]), d / meta["input_file"],
-                                           body.model_dump())
+            opts = Options.from_dict(meta["options"] | changes)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        jobs.update_summary(swing_id, result)
-        return {"meta": jobs.meta(swing_id), "result": result}
+        try:
+            jobs.rerun(swing_id, opts)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"id": swing_id}
 
     @r.post("/{swing_id}/report")
     def make_report(swing_id: str) -> dict:
         meta = meta_or_404(swing_id)
         if meta.get("status") != "done":
             raise HTTPException(409, "analysis is not finished")
-        rp = jobs.path(swing_id) / "result.json"
-        result = read_json(rp)
+        result = read_json(jobs.path(swing_id) / "result.json")
         try:
             report = claude_report(result)
         except LLMUnavailable as exc:
             raise HTTPException(503, f"Claude report unavailable: {exc}") from None
-        result["llm_report"] = report
-        write_json(rp, result)
-        return report
+        try:
+            return jobs.add_report(swing_id, result, report)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
 
     @r.get("/{swing_id}/overlay.mp4")
     def overlay(swing_id: str) -> FileResponse:

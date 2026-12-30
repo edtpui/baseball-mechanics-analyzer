@@ -10,11 +10,12 @@ __all__ = ["CUTOFF_ARM_HZ", "CUTOFF_BODY_HZ", "MIN_FILTER_SAMPLES", "derivative"
            "resample", "smooth_skeleton", "unwrap_deg"]
 
 
-def smooth_skeleton(pos: np.ndarray, fs: float) -> np.ndarray:
-    """Low-pass a (T, 12, 3) canonical skeleton: arm joints at CUTOFF_ARM_HZ, the rest at CUTOFF_BODY_HZ."""
+def smooth_skeleton(pos: np.ndarray, fs: float, t: np.ndarray | None = None) -> np.ndarray:
+    """Low-pass a (T, 12, 3) canonical skeleton: arm joints at CUTOFF_ARM_HZ, the rest at CUTOFF_BODY_HZ. `t`: the
+    sample times, for variable-frame-rate clips."""
     from .skeleton import ARM_JOINTS, J
 
-    out = lowpass(pos, fs, CUTOFF_BODY_HZ)
+    out = lowpass(pos, fs, CUTOFF_BODY_HZ, t)
     arm = [J[n] for n in ARM_JOINTS]
-    out[:, arm] = lowpass(pos[:, arm], fs, CUTOFF_ARM_HZ)
+    out[:, arm] = lowpass(pos[:, arm], fs, CUTOFF_ARM_HZ, t)
     return out

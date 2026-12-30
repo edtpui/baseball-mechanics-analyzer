@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -27,17 +27,26 @@ class PoseTrack:
     detected: np.ndarray     # (T,) bool
     width: int
     height: int
+    extra: list["PoseTrack"] = field(default_factory=list)   # further passes over the same frames (tracking.py)
 
     def save(self, path: Path) -> None:
-        np.savez_compressed(path, t=self.t, frame_index=self.frame_index, image=self.image,
+        more = {}
+        if self.extra:
+            more = {f"extra_{k}": np.stack([getattr(e, k) for e in self.extra])
+                    for k in ("image", "visibility", "world", "detected")}
+        np.savez_compressed(path, **more, t=self.t, frame_index=self.frame_index, image=self.image,
                             visibility=self.visibility, world=self.world, detected=self.detected,
                             size=np.array([self.width, self.height]))
 
     @classmethod
     def load(cls, path: Path) -> "PoseTrack":
-        d = np.load(path)
+        with np.load(path) as z:
+            d = {k: z[k] for k in z.files}
         w, h = (int(v) for v in d["size"])
-        return cls(t=d["t"], frame_index=d["frame_index"], image=d["image"], visibility=d["visibility"],
+        extra = [cls(t=d["t"], frame_index=d["frame_index"], image=d["extra_image"][k], visibility=d["extra_visibility"][k],
+                     world=d["extra_world"][k], detected=d["extra_detected"][k].astype(bool), width=w, height=h)
+                 for k in range(len(d.get("extra_image", ())))]
+        return cls(extra=extra, t=d["t"], frame_index=d["frame_index"], image=d["image"], visibility=d["visibility"],
                    world=d["world"], detected=d["detected"].astype(bool), width=w, height=h)
 
 

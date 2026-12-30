@@ -125,7 +125,44 @@ def arm_untracked(m: Motion, ev: Events, key: str) -> bool:
     e0, before, e1, after = ARM_WINDOWS[key]
     i0, i1 = getattr(ev, e0), getattr(ev, e1)
     sel = (m.t >= m.t[i0] - before) & (m.t <= m.t[i1] + after)
-    return bool((~m.arm_valid[sel]).any())
+    if (~m.arm_valid[sel]).any():
+        return True
+    # every arm angle is 3D: seen in the picture is not enough where the depth had to be reconstructed
+    return m.measured is not None and not m.measured[np.ix_(sel, [J["t_shoulder"], J["t_elbow"], J["t_wrist"]])].all()
+
+
+# Body joints each metric is read from, and when (as ARM_WINDOWS), to tell how much of it was really seen.
+_HIPS, _SHOULDERS, _LEAD = ("r_hip", "l_hip"), ("t_shoulder", "g_shoulder"), ("l_hip", "l_knee", "l_ankle")
+_FP, _BR, _TURN = ("fp", 0.02, "fp", 0.02), ("br", 0.02, "br", 0.02), ("fp", 0.10, "br", 0.05)
+BODY_SUPPORT = {
+    "stride_length": (("l_ankle",), _FP), "stride_angle": (("l_ankle", "r_ankle"), _FP),
+    "lead_knee_flexion_fp": (_LEAD, _FP), "lead_knee_flexion_br": (_LEAD, _BR),
+    "lead_knee_extension": (_LEAD, ("fp", 0.02, "br", 0.02)),
+    "pelvis_rotation_fp": (_HIPS, _FP), "torso_rotation_fp": (_SHOULDERS, _FP),
+    "hip_shoulder_sep_fp": (_HIPS + _SHOULDERS, _FP), "max_hip_shoulder_sep": (_HIPS + _SHOULDERS, _TURN),
+    "trunk_flexion_fp": (_HIPS + _SHOULDERS, _FP), "trunk_flexion_br": (_HIPS + _SHOULDERS, _BR),
+    "trunk_lateral_br": (_HIPS + _SHOULDERS, _BR),
+    "max_pelvis_rot_velo": (_HIPS, _TURN), "max_torso_rot_velo": (_SHOULDERS, _TURN),
+    "pelvis_torso_timing": (_HIPS + _SHOULDERS, _TURN), "max_pelvis_fwd_velo": (_HIPS, ("fp", 0.30, "fp", 0.05)),
+}
+MIN_SUPPORT = 0.6       # share of those samples that must be measured for the metric to keep its rating
+
+
+AT_RELEASE = ("lead_knee_flexion_br", "lead_knee_extension", "max_hip_shoulder_sep", "trunk_flexion_br", "trunk_lateral_br",
+              "max_shoulder_er", "elbow_flexion_mer", "arm_slot", "max_pelvis_rot_velo", "max_torso_rot_velo",
+              "max_elbow_ext_velo", "max_shoulder_ir_velo", "pelvis_torso_timing", "fp_to_br_time")     # need release in the clip
+
+
+def poorly_seen(m: Motion, ev: Events) -> set[str]:
+    """Metrics that rest mostly on reconstructed body positions: shown, but rated low."""
+    if m.measured is None:
+        return set()
+    out = set()
+    for key, (joints, (e0, before, e1, after)) in BODY_SUPPORT.items():
+        sel = (m.t >= m.t[getattr(ev, e0)] - before) & (m.t <= m.t[getattr(ev, e1)] + after)
+        if sel.any() and m.measured[np.ix_(sel, [J[j] for j in joints])].all(axis=1).mean() < MIN_SUPPORT:
+            out.add(key)
+    return out
 
 
 def metric_definitions() -> list[dict]:
@@ -149,6 +186,13 @@ def normalise_er(er: np.ndarray, fp: int) -> np.ndarray:
     if not np.isfinite(v):
         return er
     return er + 360.0 * np.floor((270.0 - v) / 360.0)
+
+
+def normalise_rotation(rot: np.ndarray, fp: int) -> np.ndarray:
+    """Shift an unwrapped pelvis / torso rotation by whole turns so its foot-plant value is in (-135, 225]. The
+    clip median cannot pick the turn: a pitcher who walks a circle on the mound first moves it."""
+    v = rot[fp]
+    return rot if not np.isfinite(v) else rot + 360.0 * np.floor((225.0 - v) / 360.0)
 
 
 def compute_metrics(m: Motion, kin: dict[str, np.ndarray], ev: Events,
@@ -175,8 +219,8 @@ def compute_metrics(m: Motion, kin: dict[str, np.ndarray], ev: Events,
     else:
         out["max_pelvis_fwd_velo"] = float("nan")
 
-    out["pelvis_rotation_fp"] = float(kin["pelvis_rot"][fp])
-    out["torso_rotation_fp"] = float(kin["torso_rot"][fp])
+    out["pelvis_rotation_fp"] = float(normalise_rotation(kin["pelvis_rot"], fp)[fp])
+    out["torso_rotation_fp"] = float(normalise_rotation(kin["torso_rot"], fp)[fp])
     out["hip_shoulder_sep_fp"] = float(kin["hip_shoulder_sep"][fp])
     out["max_hip_shoulder_sep"], _ = _peak(kin["hip_shoulder_sep"], _window(t, t[fp] - 0.1, t[br]))
     out["trunk_flexion_fp"] = float(kin["trunk_flexion"][fp])
@@ -207,4 +251,9 @@ def compute_metrics(m: Motion, kin: dict[str, np.ndarray], ev: Events,
     for k in ARM_WINDOWS:
         if arm_untracked(m, ev, k):
             out[k] = float("nan")
+    if not ev.release_in_clip:
+        for k in AT_RELEASE:
+            out[k] = float("nan")
+    if ev.source.get("mer") == "estimated":         # the layback peak itself was not seen
+        out["max_shoulder_er"] = out["elbow_flexion_mer"] = float("nan")
     return {k: (None if not np.isfinite(out[k]) else round(out[k], 4)) for k in METRIC_KEYS}

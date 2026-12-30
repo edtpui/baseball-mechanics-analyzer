@@ -11,8 +11,9 @@ from pitchlab import coaching
 from pitchlab.coaching import LLMUnavailable, claude_report, findings, rules_report
 from pitchlab.events import calib_for_view, detect_events
 from pitchlab.kinematics import kinematics
-from pitchlab.pipeline import Options, _finite, assemble
+from pitchlab.pipeline import Options, assemble
 from pitchlab.preprocess import prepare
+from pitchlab.storage import _finite
 from synthetic import driveline_track
 
 pytestmark = [needs_driveline, needs_reference]

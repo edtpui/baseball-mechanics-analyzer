@@ -52,7 +52,7 @@ h4 { margin: 0; font-size: var(--text-md); font-weight: 500; }
   background: var(--color-paper-3); border-bottom: var(--rule-hair) solid var(--color-rule);
 }
 .brand { font-weight: 500; letter-spacing: -0.01em; text-decoration: none; white-space: nowrap; color: var(--color-ink); }
-.topbar nav { display: flex; gap: var(--space-3xs); min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.topbar nav { display: flex; gap: var(--space-3xs); flex: none; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 .topbar nav a {
   display: inline-flex; align-items: center; min-height: var(--control-height); padding: 0 var(--space-sm);
   border-radius: var(--radius-pill); color: var(--color-muted); text-decoration: none; white-space: nowrap;
@@ -168,6 +168,9 @@ tr.na td { color: var(--color-muted); }
 .warnings li::before { content: "!"; font-weight: 500; color: var(--color-bad); text-align: center; }
 .error-box { padding: var(--space-md) var(--space-lg); border: var(--rule-hair) solid color-mix(in oklab, var(--color-bad) 45%, var(--color-rule)); border-radius: var(--radius-card); background: var(--color-bad-soft); color: var(--color-ink); }
 .error-box > strong { color: var(--color-ink); }
+.notice { display: flex; align-items: center; justify-content: space-between; gap: var(--space-sm) var(--space-lg); flex-wrap: wrap; margin-bottom: var(--space-lg); padding: var(--space-md) var(--space-lg); border: var(--rule-hair) solid color-mix(in oklab, var(--color-cool) 40%, var(--color-rule)); border-radius: var(--radius-card); background: var(--color-cool-soft); color: var(--color-ink); }
+.notice strong { font-weight: 500; }
+.notice .row { display: flex; gap: var(--space-xs); align-items: center; }
 .warn-text { color: var(--color-bad); }
 
 /* loading: the bar fills by its width attribute, never animated */
@@ -201,6 +204,9 @@ tr.na td { color: var(--color-muted); }
 .player video { width: 100%; max-height: 560px; border-radius: var(--radius-pill); background: var(--color-paper-3); }
 .player .controls { display: flex; gap: var(--space-xs); align-items: center; flex-wrap: wrap; margin-top: var(--space-sm); }
 .player .controls .readout { margin-left: auto; font-size: var(--text-sm); color: var(--color-ink-2); }
+.overlay-legend { margin-top: var(--space-xs); }
+.limb-key { display: inline-block; width: var(--space-lg); margin-right: var(--space-2xs); vertical-align: middle; border-top: 3px solid var(--color-ink-2); }
+.limb-key.dashed { margin-left: var(--space-md); border-top-style: dashed; }
 .events-table td, .events-table th { padding-block: var(--space-2xs); }
 
 /* the reading: the first tile is the clip's headline figure; the others are cut from the same sheet */
@@ -233,6 +239,7 @@ tr.na td { color: var(--color-muted); }
 .legend { display: flex; gap: var(--space-md); flex-wrap: wrap; margin-bottom: var(--space-2xs); font-size: var(--text-sm); color: var(--color-ink-2); }
 .legend-item { display: inline-flex; align-items: center; gap: var(--space-xs); }
 .line-key { display: inline-block; width: var(--space-md); height: 2px; border-radius: 1px; }
+.line-key.dashed { height: 0; border-radius: 0; border-top: 2px dashed var(--color-ink-2); background: none; }
 .grid { stroke: var(--color-rule); stroke-width: 1; }
 .axis { stroke: var(--color-rule-2); stroke-width: 1; }
 .tick { fill: var(--color-muted); font-size: var(--text-xs); }

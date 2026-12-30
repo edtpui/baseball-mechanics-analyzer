@@ -8,13 +8,19 @@ where the profile falls through half that level (a blurred step - optics, compre
 along that line alike - passes half height exactly at the true edge). An ellipse through the edge points
 gives the centre and the minor axis: an off-axis sphere images stretched radially, so its minor axis is
 2 f r / Z exactly. Shared by detection (every candidate) and the per-frame re-measurement.
+
+Below about 11 px the shaded underside of the ball sinks into the noise and the edges found belong to its lit
+part: 0.7 px too high on average. There, with the ball's size known from the fitted flight, refine_small fits a
+softly shaded disc of that size to the pixels instead.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
+from scipy.optimize import least_squares
+from scipy.special import ndtr
 
 PATCH_PAD = 6
 GATE_MIN_PX = 3.0
@@ -36,6 +42,7 @@ class Crop:
     d_pred: float
     radial: np.ndarray | None = None   # unit image direction away from the principal point
     stretch: float = 1.0               # 1 / cos(off-axis angle): the sphere's radial elongation
+    motion: np.ndarray | None = None   # image velocity of the ball here, px/s (for the smear of the exposure)
 
 
 @dataclass
@@ -49,6 +56,24 @@ class Measurement:
     contrast: float              # median colour difference from the background over the ball, grey levels
     elongation: float            # major / minor axis
     sig_uv: float
+    smear: float = float("nan")  # px the outline is longer along the motion than across it
+
+
+def _smear(p: np.ndarray, w: np.ndarray, cx: float, cy: float, direction: np.ndarray) -> float:
+    """Length of the motion smear in an outline: a disc dragged by L has its edge at r + L/2 |cos| from the
+    centre, at the angle to the motion. Robust least squares, with the centre free."""
+    rel = p - [cx, cy]
+    rho = np.maximum(np.hypot(rel[:, 0], rel[:, 1]), 1e-9)
+    c, s = rel[:, 0] / rho, rel[:, 1] / rho
+    A = np.column_stack([np.ones(len(p)), c, s, 0.5 * np.abs(c * direction[0] + s * direction[1])])
+    ww = w.copy()
+    for _ in range(4):
+        q = np.sqrt(ww)
+        x = np.linalg.lstsq(A * q[:, None], rho * q, rcond=None)[0]
+        res = np.abs(rho - A @ x)
+        k = 1.5 * (1.4826 * np.median(res) + 0.05)
+        ww = w * np.where(res <= k, 1.0, k / np.maximum(res, 1e-9))
+    return float(x[3])
 
 
 def crop_at(frame: np.ndarray, background: np.ndarray, uv, d_pred: float, t: float = 0.0,
@@ -169,7 +194,7 @@ def measure_crop(c: Crop, gate: float | None = None) -> Measurement | None:
     cx0, cy0 = float(cents[k, 0]), float(cents[k, 1])
     r0 = float(np.sqrt(area_px / np.pi))
     pts, levels = _edge_points(Dm, cx0, cy0, 1.6 * r0 + 4.0, t_low)
-    fit = None
+    fit, smear = None, float("nan")
     if len(pts) >= 0.5 * N_RAYS:
         # every edge point, weighted by the square root of its edge level: a shadowed side's edge is still
         # placed right by the half-level rule, only noisier; dropping it would leave a partial arc, on which
@@ -188,6 +213,9 @@ def measure_crop(c: Crop, gate: float | None = None) -> Measurement | None:
             circ = _fit_circle(q, np.sqrt(levels[strong].astype(np.float64)))
             if circ is not None:
                 ccx, ccy, r = circ
+                speed = 0.0 if c.motion is None else float(np.linalg.norm(c.motion))
+                if speed > 1e-6:
+                    smear = _smear(q, np.sqrt(levels[strong].astype(np.float64)), ccx, ccy, c.motion / speed)
                 if c.radial is not None and c.stretch > 1.0001:       # back to image coordinates
                     rad = np.asarray(c.radial)
                     along = (np.array([ccx, ccy]) - [cx0, cy0]) @ rad
@@ -208,4 +236,62 @@ def measure_crop(c: Crop, gate: float | None = None) -> Measurement | None:
     if np.hypot(u - uv[0], v - uv[1]) > r_gate or not (0.4 * d_pred <= d <= 2.0 * d_pred + 1.5):
         return None
     return Measurement(frame=-1, t=c.t, u=u, v=v, d=float(d), kind=kind, contrast=contrast, elongation=float(elong),
-                       sig_uv=float(sig))
+                       sig_uv=float(sig), smear=smear)
+
+
+def on_body(c: Crop) -> Crop | None:
+    """The same crop for a ball in front of the pitcher, where everything differs from the empty field: the
+    background becomes the one colour found around the ball. None if there is no such colour, or if it is the
+    field that shows there after all."""
+    h, w = c.img.shape[:2]
+    ys, xs = np.mgrid[0:h, 0:w] + 0.5
+    rho = np.hypot(xs - (c.uv_pred[0] - c.x0), ys - (c.uv_pred[1] - c.y0))
+    ring = (rho >= 0.5 * c.d_pred + 2.0) & (rho <= 0.5 * c.d_pred + 5.0)
+    if ring.sum() < 12:
+        return None
+    around = c.img[ring].astype(np.float32)
+    colour = np.median(around, axis=0)
+    if np.mean(np.linalg.norm(around - c.bg[ring], axis=1) > BODY_SPREAD) < BODY_SHARE:
+        return None
+    if np.mean(np.linalg.norm(around - colour, axis=1) < BODY_SPREAD) < BODY_SHARE:
+        return None
+    return replace(c, bg=np.broadcast_to(np.round(colour).astype(np.uint8), c.img.shape).copy())
+
+
+BODY_SPREAD = 25.0            # grey levels: how even the clothing around the ball must be...
+BODY_SHARE = 0.6              # ...over this share of the ring around it
+SMALL_D_PX = 11.0             # predicted diameters below this are centred with the shaded disc
+SMALL_EDGE_PX = 0.8           # its edge softness to start from
+SMALL_SIG_UV = 0.4            # px, scatter of its centres on synthetic clips
+_SMALL_NOISE = 6.0            # grey levels
+_SMALL_RIDGE = 0.15           # holds the shading gradient near zero unless the pixels ask for one
+
+
+def refine_small(c: Crop, m: Measurement) -> Measurement:
+    """Re-centre a small ball: least squares of a disc of the predicted diameter (free by 2%) with a linear
+    brightness gradient in each colour, blurred into the background. Returns `m` if the fit wanders off."""
+    x0, y0 = m.u - c.x0, m.v - c.y0
+    h, w = c.img.shape[:2]
+    ys, xs = np.mgrid[0:h, 0:w] + 0.5
+    k = np.hypot(xs - x0, ys - y0) <= 0.5 * c.d_pred + 5.0
+    xs, ys, img, bg = xs[k], ys[k], c.img[k].astype(np.float64), c.bg[k].astype(np.float64)
+    ridge = np.diag([1e-6, _SMALL_RIDGE, _SMALL_RIDGE])
+
+    def residuals(p: np.ndarray) -> np.ndarray:
+        r, s = 0.5 * c.d_pred * np.exp(0.02 * p[2]), SMALL_EDGE_PX * np.exp(0.3 * p[3])
+        dx, dy = xs - x0 - p[0], ys - y0 - p[1]
+        rho = np.hypot(dx, dy)
+        a = ndtr((r - rho) / s) * ndtr((r + rho) / s)
+        A = np.column_stack([a, a * dx / r, a * dy / r])
+        y = img - bg * (1.0 - a[:, None])
+        col = np.linalg.solve(A.T @ A + ridge, A.T @ y)
+        return np.concatenate([((y - A @ col) / _SMALL_NOISE).ravel(), p[2:],
+                               (np.sqrt(_SMALL_RIDGE) * col[1:] / _SMALL_NOISE).ravel()])
+
+    try:
+        p = least_squares(residuals, np.zeros(4), method="lm", max_nfev=60).x
+    except (ValueError, np.linalg.LinAlgError):
+        return m
+    if not np.all(np.isfinite(p)) or np.hypot(p[0], p[1]) > max(2.0, 0.4 * c.d_pred):
+        return m
+    return replace(m, u=float(m.u + p[0]), v=float(m.v + p[1]), sig_uv=SMALL_SIG_UV)

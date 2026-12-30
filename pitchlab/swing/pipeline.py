@@ -1,9 +1,7 @@
 """End-to-end analysis of one uploaded clip, and re-computation with manually corrected events."""
 from __future__ import annotations
 
-import json
 import logging
-import os
 import time
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
@@ -14,16 +12,20 @@ import numpy as np
 
 from . import __version__
 from ..pipeline import AnalysisError as _AppAnalysisError
+from .. import tracking
+from ..motion_prior import load_prior
 from .coaching import findings, rules_report
-from .config import ANALYSIS_MAX_SIDE, MAX_FRAMES, RENDER_MAX_SIDE
-from .events import EVENT_NAMES, Events, calib_for_view, detect_events, validate_order
+from .config import ANALYSIS_MAX_SIDE, MAX_FRAMES, REFERENCE_DIR, RENDER_MAX_SIDE
+from .events import EVENT_NAMES, Events, calib_for_view, detect_events, swing_hand_speed, validate_order
 from .kinematics import kinematics
-from .metrics import METRIC_BY_KEY, METRIC_KEYS, MPS_TO_MPH, compute_metrics, hands_untracked
+from .metrics import METRIC_BY_KEY, METRIC_KEYS, MPS_TO_MPH, PEAK_WINDOW_S, compute_metrics, hands_untracked
 from .model import predict
 from ..pose import MODEL_VARIANTS, PoseTrack, estimate
-from .preprocess import Prepared, PreprocessError, prepare
-from .reference import Reference, bat_speed_band, get_reference
+from .preprocess import OFF_SQUARE_WARN_DEG, Prepared, PreprocessError, prepare
+from .reference import Reference, bat_speed_band, fps_bucket, get_reference, view_bucket
 from .render import render_keyframes, render_overlay
+from .skeleton import MP, mediapipe_indices
+from ..storage import _finite, read_json, write_json  # noqa: F401
 from ..video_io import VideoError, iter_frames, open_readable
 
 log = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ SERIES_KEYS = ("pelvis_rot_velo", "torso_rot_velo", "lead_arm_speed", "hand_spee
                "torso_rot", "lead_knee_flexion", "trunk_flexion", "trunk_lateral", "rear_elbow_flexion",
                "lead_elbow_flexion", "rear_shoulder_abduction", "foot_speed")
 MAX_SERIES_POINTS = 600
+MIN_FPS_TO_PREDICT = 45.0
 
 
 class AnalysisError(_AppAnalysisError):
@@ -85,56 +88,35 @@ class Options:
         return self.height_cm / 100.0 if self.height_cm else None
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1, allow_nan=False, default=_json_default), encoding="utf-8")
-    # On Windows a replace fails while another thread has the target open for reading; retry briefly.
-    for attempt in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 19:
-                raise
-            time.sleep(0.05)
-
-
-def _json_default(o):
-    if isinstance(o, np.floating):
-        return float(o) if np.isfinite(o) else None
-    if isinstance(o, np.integer):
-        return int(o)
-    if isinstance(o, np.bool_):
-        return bool(o)
-    if isinstance(o, np.ndarray):
-        return o.tolist()
-    raise TypeError(f"not JSON serialisable: {type(o)}")
-
-
-def _finite(o):
-    if isinstance(o, dict):
-        return {k: _finite(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple)):
-        return [_finite(v) for v in o]
-    if isinstance(o, (float, np.floating)):
-        return float(o) if np.isfinite(o) else None
-    return o
-
-
-def write_json(path: Path, data: dict) -> None:
-    _atomic_write_json(path, _finite(data))
-
-
-def read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _poorly_seen(prep: Prepared, ev: Events) -> frozenset[str]:
+    """Body metrics whose hips or shoulders were mostly reconstructed at the moment they are read: shown, but
+    rated one level lower."""
+    if prep.measured3 is None:
+        return frozenset()
+    t = prep.motion.t
+    hips, shoulders = [MP["l_hip"], MP["r_hip"]], [MP["l_shoulder"], MP["r_shoulder"]]
+    out = set()
+    for key in METRIC_KEYS:
+        joints = (hips if "pelvis" in key else []) + (shoulders if "torso" in key else [])
+        if "hip_shoulder" in key or "trunk" in key:
+            joints = hips + shoulders
+        name = key.rsplit("_", 1)[-1]
+        at = getattr(ev, name) if name in EVENT_NAMES else None
+        sel = np.abs(t - t[at]) <= 0.02 if at is not None else (t >= t[ev.fp] - 0.1) & (t <= t[ev.contact] + 0.02)
+        if joints and sel.any() and prep.measured3[np.ix_(sel, joints)].all(axis=1).mean() < 0.6:
+            out.add(key)
+    return frozenset(out)
 
 
 # ------------------------------------------------------------------------------------------ assembly
-def _unavailable_reasons(prep: Prepared, ev: Events, has_height: bool) -> dict[str, str]:
+def _unavailable_reasons(prep: Prepared, ev: Events, has_height: bool, withheld: dict[str, str]) -> dict[str, str]:
+    """Why a metric has no value; `withheld` are the reasons known from computing it."""
     out = {}
     for k in METRIC_KEYS:
         md = METRIC_BY_KEY[k]
-        if md.needs_heading and not prep.heading_known:
+        if k in withheld:
+            out[k] = withheld[k]
+        elif md.needs_heading and not prep.heading_known:
             out[k] = "Needs a camera squared to the pitcher-plate line."
         elif md.needs_translation and prep.motion.track_forward is None:
             out[k] = "Needs a static side-on camera."
@@ -162,6 +144,8 @@ def _series(prep: Prepared, kin: dict, ev: Events, hand_mph_per_ll: float | None
     data = {"sample": idx.tolist(), "t_ms": ((t[idx] - t[ev.contact]) * 1000.0).round(2).tolist()}
     for k in SERIES_KEYS:
         data[k] = [None if not np.isfinite(x) else round(float(x), 2) for x in kin[k][idx]]
+    # False where the hands or elbows were not seen and their path was reconstructed or bridged
+    data["hands_measured"] = [bool(x) for x in kin["hands_valid"][idx]]
     if hand_mph_per_ll:
         data["hand_speed_mph"] = [None if v is None else round(v * hand_mph_per_ll, 2) for v in data["hand_speed"]]
     return data
@@ -196,16 +180,79 @@ def _quality_warnings(prep: Prepared, ev: Events, ref: Reference) -> list[str]:
     return w
 
 
+# A real swing's peak hand speed, relative to the Driveline median for the same view and frame rate. Below FAIL
+# the clip is slow motion played at its playback rate (every time and speed is wrong) or holds no swing.
+# Simulated: played at half speed 0.45-0.76 (median 0.56), at a quarter 0.25-0.45; the slowest real swing in the
+# Driveline data 0.65. The hips' rotation speed separates them as well (slowest real swing 0.62).
+SWING_SPEED_FAIL = 0.5
+SWING_SPEED_WARN = 0.65
+
+
+def swing_check(prep: Prepared, kin: dict, ev: Events, ref: Reference) -> dict:
+    t, ct, fps = prep.motion.t, prep.motion.t[ev.contact], prep.quality["fps_effective"]
+    if not ev.contact_in_clip:          # the fastest part may be missing
+        return {"signal": None, "peak": None, "typical": None, "ratio": None, "fail": False, "warn": False}
+    # off square the image foreshortens the hands' path, so they are judged in 3D like a view from behind
+    square = (prep.quality.get("camera_off_square_deg") or 0.0) <= OFF_SQUARE_WARN_DEG
+    view = view_bucket(prep.camera_view) if square else "behind"
+    if np.mean(kin["hands_valid"][(t >= ct - 0.15) & (t <= ct + 0.05)]) >= 0.8:
+        signal = "hands"
+        peak = swing_hand_speed(t, kin, ev.contact, view)
+        typical = (ref.calibration.get("swing_hand_speed") or {}).get(view, {}).get(fps_bucket(fps))
+    else:                               # the hands were not seen at their fastest: judge the hips
+        signal = "hips"
+        turn = np.abs(kin["pelvis_rot_velo"][(t >= ct - PEAK_WINDOW_S[0]) & (t <= ct + PEAK_WINDOW_S[1])])
+        peak = float(np.nanmax(turn)) if np.isfinite(turn).any() else float("nan")
+        dist = ref.condition(fps, view)["distributions"].get("max_pelvis_rot_velo")
+        typical = dist["percentiles"]["50"] if dist else None
+    ratio = peak / typical if typical and np.isfinite(peak) else None
+    return {"signal": signal, "peak": peak, "typical": typical, "ratio": ratio,
+            "fail": ratio is not None and ratio < SWING_SPEED_FAIL,
+            "warn": ratio is not None and ratio < SWING_SPEED_WARN}
+
+
+def _swing_speeds(chk: dict) -> str:
+    unit, d = ("leg lengths/s", 1) if chk["signal"] == "hands" else ("degrees/s", 0)
+    return f"{chk['peak']:.{d}f} vs a typical {chk['typical']:.0f} {unit}"
+
+
+def swing_failure_message(chk: dict) -> str:
+    return (f"Couldn't find a full-speed swing in this clip: the {chk['signal']} move far slower than any hitter's in the "
+            f"Driveline data ({_swing_speeds(chk)}). Either the clip does not include the swing, or it is a slow-motion "
+            "video that plays slowed down - then upload it again with Capture frame rate set to the rate it was "
+            "filmed at (usually 120 or 240).")
+
+
+def _drop_implausible(raw: dict, fps: float, view: str, ref: Reference, withheld: dict[str, str]) -> None:
+    """Withhold values no swing in the reference comes near: they are tracking failures, and would otherwise
+    lead the coaching report and feed the bat-speed model."""
+    for k, v in raw.items():
+        if v is not None and ref.implausible(k, v, fps, view):
+            md = METRIC_BY_KEY[k]
+            withheld[k] = (f"Measured {v:.{md.decimals}f} {md.unit}, far outside anything in the reference group, so the "
+                           "tracking must have failed here.")
+            raw[k] = None
+
+
 def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: dict) -> dict:
     kin = kinematics(prep.motion)
-    raw = compute_metrics(prep.motion, kin, ev, ref.height_per_leg_length, opts.height_m, ref.height_per_leg_length_3d)
+    withheld: dict[str, str] = {}
+    raw = compute_metrics(prep.motion, kin, ev, ref.height_per_leg_length, opts.height_m, ref.height_per_leg_length_3d,
+                          withheld)
     t = prep.motion.t
     fps = prep.quality["fps_effective"]
+    view = prep.camera_view
+    _drop_implausible(raw, fps, view, ref, withheld)
+    measured_heading = bool(prep.quality.get("heading_measured"))
+    if measured_heading:
+        raw["stride_angle"] = None
+        withheld["stride_angle"] = "The camera is off square and its angle was measured partly from the stride itself."
 
     body = None
     if opts.height_cm and opts.weight_kg:
         body = {"height_m": opts.height_cm / 100.0, "mass_kg": opts.weight_kg}
-    predictions = predict(ref.models, raw, body) if ref.models else []
+    # the models are trained on 60-240 fps clips; peak speeds read lower at 30 fps
+    predictions = predict(ref.models, raw, body) if ref.models and fps >= MIN_FPS_TO_PREDICT else []
 
     band_source = None
     speed_for_band = None
@@ -216,10 +263,16 @@ def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: d
         if bp:
             speed_for_band, band_source = bp["value"], "predicted"
     level = opts.level if opts.level in REFERENCE_LEVELS else None
-    metrics = ref.compare(raw, fps, unavailable=_unavailable_reasons(prep, ev, opts.height_m is not None),
-                          bat_speed_mph=speed_for_band, level=level)
+    lower = frozenset(k for k in METRIC_KEYS if METRIC_BY_KEY[k].needs_heading and measured_heading) | _poorly_seen(prep, ev)
+    metrics = ref.compare(raw, fps, unavailable=_unavailable_reasons(prep, ev, opts.height_m is not None, withheld),
+                          bat_speed_mph=speed_for_band, level=level, view=view, lower=lower)
 
     warnings = _quality_warnings(prep, ev, ref)
+    chk = swing_check(prep, kin, ev, ref)
+    if chk["warn"]:
+        warnings.append(f"The {chk['signal']} move slower than any hitter's in the Driveline reference "
+                        f"({_swing_speeds(chk)}). If this is a slow-motion clip that plays slowed down, re-run it with the "
+                        "capture frame rate; otherwise read the results with caution.")
     pelvis_ct = kin["pelvis_rot"][ev.contact]
     if np.isfinite(pelvis_ct) and prep.heading_known and not (20.0 <= pelvis_ct <= 200.0):
         warnings.append("At contact the hips do not face the pitcher in the reconstructed 3D pose; rotation metrics "
@@ -241,7 +294,7 @@ def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: d
                     "sensor_bat_speed_mph": opts.bat_speed_mph},
         "reference_group": {"n_swings": src.get("n_swings"), "n_hitters": src.get("n_athletes")},
         "video": video | {"fps_effective": fps, "samples": int(len(t)), "capture_fps_override": opts.capture_fps},
-        "quality": prep.quality | {"warnings": warnings, "heading_known": prep.heading_known},
+        "quality": prep.quality | {"warnings": warnings, "heading_known": prep.heading_known, "swing_check": chk},
         "events": events,
         "event_summary": {k: round(v["ms_from_contact"]) for k, v in events.items() if v and k != "contact"},
         "metrics": metrics,
@@ -249,6 +302,9 @@ def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: d
             "bat_speed_mph": speed_for_band, "source": band_source, "band": bat_speed_band(speed_for_band)},
         "predictions": predictions,
         "series": _series(prep, kin, ev, hand_mph_per_ll),
+        # ms from contact for every analysed sample: exact on variable-frame-rate clips, where
+        # "sample / fps" is not
+        "timeline_ms": [round(float(x), 1) for x in (t - t[ev.contact]) * 1000.0],
     }
     result["findings"] = findings(metrics)
     result["report"] = {"source": "rules", "text": rules_report(result)}
@@ -256,6 +312,27 @@ def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: d
 
 
 # ------------------------------------------------------------------------------------------ running
+def _second_opinions(readable: Path, track: PoseTrack, opts: Options, info, ref: Reference, progress) -> tuple[list[PoseTrack], float | None]:
+    """Extra pose passes over a badly tracked swing (tracking.py). The strongest pose model is used whatever the
+    first pass ran with: the stretch is short and this is where the weaker ones fail."""
+    prior = load_prior(REFERENCE_DIR / tracking.PRIOR_FILE)
+    if prior is None:
+        return [], None
+    t = np.arange(len(track.t)) / float(opts.capture_fps) if opts.capture_fps else track.t - track.t[0]
+    progress(0.70, "Checking the tracking")
+    # with the side unknown, whichever explains the motion better says when it happens
+    sides = ("R", "L") if opts.bats == "auto" else (opts.bats,)
+    event_t, _ = min((tracking.locate_event(prior, t, track, mediapipe_indices(s), mediapipe_indices("L" if s == "R" else "R"),
+                                            s == "L") for s in sides), key=lambda found: found[1])
+    try:
+        extra = tracking.extra_passes(readable, track, event_t, "heavy", ANALYSIS_MAX_SIDE, opts.trim_start_s,
+                                     opts.trim_end_s, t, lambda f: progress(0.70 + 0.02 * f, "Re-tracking the fast part"))
+        return extra, event_t
+    except (FileNotFoundError, VideoError, ValueError) as exc:
+        log.warning("extra pose passes skipped: %s", exc)
+        return [], event_t
+
+
 def run(analysis_dir: Path, opts: Options, input_path: Path,
         progress: Callable[[float, str], None] = lambda f, s: None) -> dict:
     ref = get_reference()
@@ -289,11 +366,12 @@ def run(analysis_dir: Path, opts: Options, input_path: Path,
         raise AnalysisError(str(exc)) from exc
     if len(track.t) > MAX_FRAMES:
         raise AnalysisError(f"The clip has {len(track.t)} frames (limit {MAX_FRAMES}); trim it to the swing.")
+    track.extra, contact_t = _second_opinions(readable, track, opts, info, ref, progress)
     track.save(analysis_dir / "pose.npz")
 
     progress(0.72, "Detecting events and computing metrics")
     try:
-        prep = prepare(track, opts.bats, opts.alignment, opts.capture_fps, ref.calibration)
+        prep = prepare(track, opts.bats, opts.alignment, opts.capture_fps, ref.calibration, contact_t)
         kin = kinematics(prep.motion)
         ev = detect_events(prep.motion.t, kin, calib_for_view(ref.calibration, prep.camera_view))
     except PreprocessError as exc:
@@ -303,16 +381,19 @@ def run(analysis_dir: Path, opts: Options, input_path: Path,
 
     video = info.as_dict() | {"decoded_path": readable.name, "analysis_size": [track.width, track.height]}
     result = assemble(prep, ev, ref, opts, video)
+    if result["quality"]["swing_check"]["fail"]:
+        raise AnalysisError(swing_failure_message(result["quality"]["swing_check"]))
 
     progress(0.8, "Rendering key frames")
     result["keyframes"] = render_keyframes(readable, analysis_dir / "keyframes", prep.frame_index, prep.image_smooth,
                                            (track.width, track.height), prep.bats, ev.as_dict(), RENDER_MAX_SIDE,
-                                           opts.trim_start_s, opts.trim_end_s)
+                                           opts.trim_start_s, opts.trim_end_s, prep.measured)
     progress(0.83, "Rendering overlay video")
     size = render_overlay(readable, analysis_dir / "overlay.mp4", prep.frame_index, prep.image_smooth,
                           (track.width, track.height), prep.bats, info.fps, RENDER_MAX_SIDE,
                           opts.trim_start_s, opts.trim_end_s,
-                          progress=lambda f: progress(0.83 + 0.16 * f, "Rendering overlay video"))
+                          progress=lambda f: progress(0.83 + 0.16 * f, "Rendering overlay video"),
+                          measured=prep.measured)
     result["overlay"] = {"file": "overlay.mp4", "fps": info.fps, "size": list(size), "frames": int(len(prep.motion.t))}
     result["processing_s"] = round(time.time() - started, 1)
     write_json(analysis_dir / "result.json", result)
@@ -321,22 +402,27 @@ def run(analysis_dir: Path, opts: Options, input_path: Path,
 
 
 def recompute_with_events(analysis_dir: Path, opts: Options, input_path: Path, manual: dict[str, int | None]) -> dict:
-    """Re-derive every metric with user-corrected event samples (no new pose estimation)."""
+    """Re-derive every metric with user-corrected event samples (no new pose estimation). Events the user set,
+    now or in an earlier correction, stay where they are; the others are found again around them, and the notes
+    about them are written afresh."""
     ref = get_reference()
     prev = read_json(analysis_dir / "result.json")
     track = PoseTrack.load(analysis_dir / "pose.npz")
-    prep = prepare(track, opts.bats, opts.alignment, opts.capture_fps, ref.calibration)
+    prep = prepare(track, opts.bats, opts.alignment, opts.capture_fps, ref.calibration,
+                   prev["quality"].get("tracking", {}).get("event_s"))
     n = len(prep.motion.t)
-    old = {k: (v["sample"] if v else None) for k, v in prev["events"].items()}
-    merged = {k: (manual.get(k) if manual.get(k) is not None else old.get(k)) for k in EVENT_NAMES}
-    if merged["fp"] is None or merged["contact"] is None:
-        raise ValueError("foot plant and contact are required")
-    source = {k: ("manual" if manual.get(k) is not None and manual.get(k) != old.get(k)
-                  else prev["events"][k]["source"] if prev["events"].get(k) else "missing")
-              for k in merged}
-    ev = Events(fp=int(merged["fp"]), contact=int(merged["contact"]),
-                load=None if merged["load"] is None else int(merged["load"]),
-                lift=None if merged["lift"] is None else int(merged["lift"]), source=source)
+    fixed: dict[str, int] = {}
+    for k in EVENT_NAMES:
+        before = prev["events"].get(k)
+        new = manual.get(k)
+        if new is not None and (before is None or new != before["sample"]):
+            fixed[k] = int(new)
+        elif before is not None and before["source"] == "manual":
+            fixed[k] = int(before["sample"])
+    for k, v in fixed.items():
+        if not 0 <= v < n:
+            raise ValueError(f"{k} frame {v} is outside 0..{n - 1}")
+    ev = detect_events(prep.motion.t, kinematics(prep.motion), calib_for_view(ref.calibration, prep.camera_view), fixed)
     validate_order(ev, n)
     readable = analysis_dir / prev["video"]["decoded_path"]
     if not readable.exists():
@@ -344,10 +430,17 @@ def recompute_with_events(analysis_dir: Path, opts: Options, input_path: Path, m
     result = assemble(prep, ev, ref, opts, prev["video"])
     result["keyframes"] = render_keyframes(readable, analysis_dir / "keyframes", prep.frame_index, prep.image_smooth,
                                            (track.width, track.height), prep.bats, ev.as_dict(), RENDER_MAX_SIDE,
-                                           opts.trim_start_s, opts.trim_end_s)
+                                           opts.trim_start_s, opts.trim_end_s, prep.measured)
     for k in ("overlay", "processing_s"):
         if k in prev:
             result[k] = prev[k]
+    if prev.get("analysis_version") != __version__ and "overlay" in prev:
+        # the skeleton in the old overlay came from the older tracking
+        fps = prev["overlay"]["fps"]
+        size = render_overlay(readable, analysis_dir / "overlay.mp4", prep.frame_index, prep.image_smooth,
+                              (track.width, track.height), prep.bats, fps, RENDER_MAX_SIDE, opts.trim_start_s,
+                              opts.trim_end_s, measured=prep.measured)
+        result["overlay"] = {"file": "overlay.mp4", "fps": fps, "size": list(size), "frames": n}
     if prev.get("llm_report"):
         result["llm_report"] = prev["llm_report"] | {"stale": True}
     write_json(analysis_dir / "result.json", result)

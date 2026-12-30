@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from .skeleton import MP, MP_EDGES
+from ..render import dashed_line
 from ..video_io import H264Writer, iter_frames, scaled_size
 
 # BGR colours: rear (top-hand) arm stands out, lead arm second, lead leg green, the rest neutral.
@@ -32,18 +33,26 @@ def _edge_colour(a: int, b: int, bats: str) -> tuple[int, int, int]:
     return BODY
 
 
-def draw_skeleton(frame: np.ndarray, pts: np.ndarray, bats: str, scale: float) -> None:
+def draw_skeleton(frame: np.ndarray, pts: np.ndarray, bats: str, scale: float,
+                  measured: np.ndarray | None = None) -> None:
+    """Limbs that were reconstructed rather than seen (`measured` False at either end) are dashed, their joints hollow."""
     th = max(2, int(round(3 * scale)))
     for a, b in MP_EDGES:
         pa, pb = pts[a], pts[b]
         if np.isfinite(pa).all() and np.isfinite(pb).all():
-            cv2.line(frame, tuple(int(v) for v in pa), tuple(int(v) for v in pb),
-                     _edge_colour(a, b, bats), th, cv2.LINE_AA)
+            colour = _edge_colour(a, b, bats)
+            if measured is None or (measured[a] and measured[b]):
+                cv2.line(frame, tuple(int(v) for v in pa), tuple(int(v) for v in pb), colour, th, cv2.LINE_AA)
+            else:
+                dashed_line(frame, pa, pb, colour, th, scale)
     for i in (11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28):
         p = pts[i]
         if np.isfinite(p).all():
             cv2.circle(frame, (int(p[0]), int(p[1])), th + 1, (30, 30, 30), -1, cv2.LINE_AA)
-            cv2.circle(frame, (int(p[0]), int(p[1])), th, (255, 255, 255), -1, cv2.LINE_AA)
+            fill = (255, 255, 255) if measured is None or measured[i] else (30, 30, 30)
+            cv2.circle(frame, (int(p[0]), int(p[1])), th, fill, -1, cv2.LINE_AA)
+            if fill != (255, 255, 255):
+                cv2.circle(frame, (int(p[0]), int(p[1])), th + 1, (255, 255, 255), 1, cv2.LINE_AA)
 
 
 def _label(frame: np.ndarray, text: str, scale: float, y: int | None = None) -> None:
@@ -59,7 +68,8 @@ def _label(frame: np.ndarray, text: str, scale: float, y: int | None = None) -> 
 def render_overlay(video_path: Path, out_path: Path, frame_index: np.ndarray, image_pts: np.ndarray,
                    analysis_size: tuple[int, int], bats: str, fps: float, max_side: int,
                    start_s: float | None, end_s: float | None,
-                   progress: Callable[[float], None] | None = None) -> tuple[int, int]:
+                   progress: Callable[[float], None] | None = None,
+                   measured: np.ndarray | None = None) -> tuple[int, int]:
     """Write the analysed frames with the skeleton drawn on them. Returns the output size."""
     lookup = {int(fi): k for k, fi in enumerate(frame_index)}
     out_size: tuple[int, int] | None = None
@@ -78,7 +88,7 @@ def render_overlay(video_path: Path, out_path: Path, frame_index: np.ndarray, im
             sy = frame.shape[0] / analysis_size[1]
             pts = image_pts[k] * np.array([sx, sy])
             scale = frame.shape[0] / 540.0
-            draw_skeleton(frame, pts, bats, scale)
+            draw_skeleton(frame, pts, bats, scale, None if measured is None else measured[k])
             _label(frame, f"frame {k + 1}", scale)
             writer.write(frame)
             done += 1
@@ -94,7 +104,8 @@ def render_overlay(video_path: Path, out_path: Path, frame_index: np.ndarray, im
 
 def render_keyframes(video_path: Path, out_dir: Path, frame_index: np.ndarray, image_pts: np.ndarray,
                      analysis_size: tuple[int, int], bats: str, events: dict[str, int | None],
-                     max_side: int, start_s: float | None, end_s: float | None) -> dict[str, str]:
+                     max_side: int, start_s: float | None, end_s: float | None,
+                     measured: np.ndarray | None = None) -> dict[str, str]:
     """JPEG of each event frame with the skeleton. Returns event -> file name."""
     out_dir.mkdir(parents=True, exist_ok=True)
     wanted: dict[int, list[tuple[str, int]]] = {}
@@ -111,7 +122,8 @@ def render_keyframes(video_path: Path, out_dir: Path, frame_index: np.ndarray, i
             sx = img.shape[1] / analysis_size[0]
             sy = img.shape[0] / analysis_size[1]
             scale = img.shape[0] / 540.0
-            draw_skeleton(img, image_pts[k] * np.array([sx, sy]), bats, scale)
+            draw_skeleton(img, image_pts[k] * np.array([sx, sy]), bats, scale,
+                          None if measured is None else measured[k])
             _label(img, EVENT_LABELS.get(name, name), scale)
             fname = f"{name}.jpg"
             cv2.imwrite(str(out_dir / fname), img, [cv2.IMWRITE_JPEG_QUALITY, 88])

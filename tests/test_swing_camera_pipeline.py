@@ -5,12 +5,15 @@ import numpy as np
 import pytest
 
 from conftest import needs_swing_driveline as needs_driveline, needs_swing_reference as needs_reference
+from pitchlab.motion_prior import load_prior
+from pitchlab.swing.config import REFERENCE_DIR
 from pitchlab.swing.driveline import simulate_video
 from pitchlab.swing.events import calib_for_view, detect_events
 from pitchlab.swing.kinematics import kinematics
-from pitchlab.swing.metrics import compute_metrics
+from pitchlab.swing.metrics import STARTS_LATE, compute_metrics
 from pitchlab.swing.preprocess import prepare
-from swing_synthetic import driveline_track
+from pitchlab.tracking import PRIOR_FILE
+from swing_synthetic import add_noise, blur_hands, driveline_track
 
 
 # the hitting data and reference under the pitching tests' fixture names
@@ -47,7 +50,8 @@ def metrics_of(m, reference, view, height_m):
 
 
 def lab_metrics(tr, reference, fps=240.0, view="side"):
-    m = simulate_video(tr, fps, 0.0, np.random.default_rng(0), view=view, camera="nominal")
+    m = simulate_video(tr, fps, 0.0, np.random.default_rng(0), view=view, camera="nominal",
+                       prior=load_prior(REFERENCE_DIR / PRIOR_FILE))
     met, ev = metrics_of(m, reference, view, tr.height_m)
     return met, ev, m
 
@@ -124,3 +128,93 @@ def test_depth_jumps_on_the_hands_do_not_move_contact(trials, reference):
     noisy = prepare(track, "auto", "square", None, reference.calibration)
     ct_noisy = detect_events(noisy.motion.t, kinematics(noisy.motion), calib_for_view(reference.calibration, "side")).contact
     assert abs(ct_noisy - ct_clean) <= 1
+
+
+def contact_error(track, tr, reference, alignment="square"):
+    prep = prepare(track, tr.bats, alignment, None, reference.calibration)
+    ev = detect_events(prep.motion.t, kinematics(prep.motion), calib_for_view(reference.calibration, prep.camera_view))
+    return prep.motion.t[ev.contact] + track.t[0] - tr.events_s["contact"], ev, prep
+
+
+@pytest.mark.parametrize("fps", [30.0, 60.0])
+def test_contact_survives_blurred_hands(trials, reference, fps):
+    """Hands lost from 100 ms before contact to 40 ms after: contact used to land 170-190 ms late, unmarked."""
+    errs = []
+    hitters = {}                 # one swing each: one hitter's habits must not decide the median
+    for tr in pick(trials, "R", 40) + pick(trials, "L", 40):
+        hitters.setdefault((tr.bats, tr.user), tr)
+    chosen = [tr for (bats, _), tr in hitters.items() if bats == "R"][:4] + [tr for (bats, _), tr in hitters.items() if bats == "L"][:3]
+    assert len(chosen) == 7
+    for i, tr in enumerate(chosen):
+        ct = tr.events_s["contact"]
+        rng = np.random.default_rng(i)
+        track = blur_hands(add_noise(driveline_track(tr, "side", fps=fps), rng), ct - 0.10, ct + 0.04, rng)
+        err, ev, prep = contact_error(track, tr, reference)
+        errs.append(abs(err))
+        assert ev.source["contact"] == "estimated"
+        assert not kinematics(prep.motion)["hands_valid"][ev.contact]          # reconstructed, never "tracked"
+    assert np.median(errs) < 0.020 and max(errs) < 0.045
+
+
+@pytest.mark.parametrize("yaw", [30.0, -30.0])
+def test_contact_from_an_angle(trials, reference, yaw):
+    errs = [contact_error(driveline_track(tr, "side", fps=120.0, yaw_deg=yaw), tr, reference, "angled")[0]
+            for tr in pick(trials, "R", 3) + pick(trials, "L", 2)]
+    assert np.median(np.abs(errs)) < 0.012 and np.abs(errs).max() < 0.03
+
+
+@pytest.mark.parametrize("bats", ["R", "L"])
+def test_camera_off_square_is_measured(trials, reference, bats):
+    for tr in pick(trials, bats, 3):
+        square = prepare(driveline_track(tr, "side", fps=120.0), bats, "square", None, reference.calibration)
+        assert square.heading_known and not square.quality["heading_measured"]
+        off = prepare(driveline_track(tr, "side", fps=120.0, yaw_deg=35.0), bats, "square", None, reference.calibration)
+        assert not off.heading_known and off.camera_view == "side"
+        assert off.quality["camera_off_square_deg"] == pytest.approx(35.0, abs=12.0)
+        assert any("off square" in n for n in off.notes)
+
+
+def test_slightly_off_square_rotation_is_corrected(trials, reference):
+    fixed = []
+    for tr in pick(trials, "R", 4) + pick(trials, "L", 4):
+        lab = lab_metrics(tr, reference)[0]["pelvis_rotation_contact"]
+        prep = prepare(driveline_track(tr, "side", fps=120.0, yaw_deg=17.0), tr.bats, "square", None, reference.calibration)
+        if prep.quality["heading_measured"]:
+            fixed.append(abs(metrics_of(prep.motion, reference, "side", tr.height_m)[0]["pelvis_rotation_contact"] - lab))
+    assert len(fixed) >= 3 and np.median(fixed) < 9.0           # 17 deg without the correction
+
+
+def test_batting_side_from_behind_at_high_frame_rate(trials, reference):
+    """Jitter differentiated at 240 fps used to outrun the hands and pick the wrong swing time and side."""
+    for i, tr in enumerate(pick(trials, "R", 4) + pick(trials, "L", 4)):
+        track = add_noise(driveline_track(tr, "behind"), np.random.default_rng(i), 1.5)
+        assert prepare(track, "auto", "square", None, reference.calibration).bats == tr.bats
+
+
+def test_scale_does_not_depend_on_the_length_of_the_stance(trials, reference):
+    tr = pick(trials, "R", 1)[0]
+    track = driveline_track(tr, "side", fps=120.0)
+    prep = prepare(track, "R", "square", None, reference.calibration)
+    still = np.zeros(6 * 120, dtype=int)                       # hold the first frame for 6 s
+    order = np.concatenate([still, np.arange(len(track.t))])
+    for name in ("image", "world", "visibility", "detected"):
+        setattr(track, name, getattr(track, name)[order])
+    track.t = np.arange(len(order)) / 120.0
+    track.frame_index = np.arange(len(order))
+    long = prepare(track, "R", "square", None, reference.calibration)
+    assert long.motion.track_scale == pytest.approx(prep.motion.track_scale, rel=0.003)
+
+
+def test_late_clip_start_withholds_the_knee_bend(trials, reference):
+    tr = pick(trials, "R", 1)[0]
+    track = driveline_track(tr, "side", fps=120.0)
+    keep = track.t >= tr.events_s["contact"] - 0.35
+    for name in ("t", "frame_index", "image", "world", "visibility", "detected"):
+        setattr(track, name, getattr(track, name)[keep])
+    prep = prepare(track, "R", "square", None, reference.calibration)
+    kin = kinematics(prep.motion)
+    reasons = {}
+    ev = detect_events(prep.motion.t, kin, calib_for_view(reference.calibration, "side"))
+    met = compute_metrics(prep.motion, kin, ev, reasons=reasons)
+    assert met["max_lead_knee_flexion"] is None and reasons["max_lead_knee_flexion"] == STARTS_LATE
+    assert met["pelvis_rotation_contact"] is not None

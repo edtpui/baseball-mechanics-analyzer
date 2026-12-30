@@ -1,10 +1,14 @@
 """Swing HTTP API (/api/swings): validation, upload -> background job -> failure reporting, listing, deletion."""
+import shutil
+import threading
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
 from conftest import needs_pose_model, needs_swing_reference as needs_reference
+from pitchlab import storage
+from pitchlab.swing.pipeline import Options
 from test_render_video import make_clip
 
 pytestmark = [needs_reference, needs_pose_model]
@@ -77,3 +81,61 @@ def test_unknown_and_malformed_ids(client):
 def test_index_and_static(client):
     assert client.get("/").status_code == 200
     assert client.get("/static/swing.js").status_code == 200
+
+
+@pytest.fixture()
+def finished(client, monkeypatch):
+    """A stored result with just enough in it, and a recompute that only moves the event."""
+    from pitchlab import server
+    from pitchlab.swing import api
+    q = server.swing_jobs
+    aid, d = q.create("clip.mp4", ".mp4", Options().validate())
+    (d / "input.mp4").write_bytes(b"0123")
+    q._write_meta(aid, status="done", size_bytes=4, summary={"analysis_version": q.current_version()})
+    storage.write_json(d / "result.json", {"analysis_version": q.current_version(), "events": {"fp": 10}})
+
+    def recompute(folder, opts, path, manual):
+        r = storage.read_json(folder / "result.json") | {"events": {"fp": manual["fp"]}}
+        storage.write_json(folder / "result.json", r)
+        return r
+    monkeypatch.setattr(api, "recompute_with_events", recompute)
+    monkeypatch.setattr(q, "update_summary", lambda *a: None)
+    submitted = []
+    monkeypatch.setattr(q._worker, "submit", lambda fn, i: submitted.append(i))
+    yield aid, d, submitted
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_report_keeps_events_corrected_while_it_was_written(client, finished, monkeypatch):
+    from pitchlab.swing import api
+    aid, d, _ = finished
+    started, go = threading.Event(), threading.Event()
+
+    def report(result):
+        started.set()
+        assert go.wait(20)
+        return {"text": "x"}
+    monkeypatch.setattr(api, "claude_report", report)
+    th = threading.Thread(target=lambda: client.post(f"/api/swings/{aid}/report"))
+    th.start()
+    assert started.wait(10)
+    assert client.post(f"/api/swings/{aid}/events", json={"fp": 4}).status_code == 200
+    go.set()
+    th.join()
+    result = storage.read_json(d / "result.json")
+    assert result["events"] == {"fp": 4} and result["llm_report"] == {"text": "x", "stale": True}
+
+
+def test_rerun_and_older_version(client, finished):
+    aid, d, submitted = finished
+    url = f"/api/swings/{aid}"
+    assert client.get(url).json()["outdated"] is False
+    storage.write_json(d / "result.json", storage.read_json(d / "result.json") | {"analysis_version": "0.0.1"})
+    assert client.get(url).json()["outdated"] is True
+    assert client.post(f"{url}/events", json={"fp": 4}).json()["outdated"] is True
+    assert client.post(f"{url}/rerun", json={"bats": "X"}).status_code == 422
+    assert client.post(f"{url}/rerun", json={"bats": "L", "bat_speed_mph": 70}).status_code == 202
+    meta = client.get(url).json()["meta"]
+    assert submitted == [aid] and meta["status"] == "queued" and meta["summary"] is None
+    assert meta["options"]["bats"] == "L" and meta["options"]["bat_speed_mph"] == 70
+    assert client.post(f"{url}/rerun").status_code == 409

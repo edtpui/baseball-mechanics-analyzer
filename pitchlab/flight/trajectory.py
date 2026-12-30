@@ -36,6 +36,7 @@ CD_SIGMA_FRAC = 0.18
 SIZE_SIGMA_FLOOR = 0.025         # relative, random from frame to frame
 SIZE_SIGMA_PX = 0.35
 SIZE_SCALE_SIGMA = 0.05          # systematic size error shared by all frames (lighting, edge judgement)
+SIZE_SCALE_MEAN = 0.97           # ...around this: the shaded rim of the ball is lost, so it reads a little small
 SIZE_MIN_PX = 9.0                # smaller images are not used for distance (a shadowed half vanishes)
 EXTENSION_SIGMA_FT = 0.8
 DEFAULT_EXTENSION_FT = 6.0       # at 60.5 ft; scaled with the pitching distance for youth fields
@@ -60,6 +61,8 @@ class Setup:
     zone_top_in: float = 42.0
     altitude_ft: float = 0.0
     pitcher_height_in: float | None = None
+    catcher: bool = True                    # False: nobody and nothing stops the ball at the plate
+    catch_ft: float | None = None           # measured: glove or net, behind the back tip of the plate
 
     @property
     def extension_prior_ft(self) -> float:
@@ -77,8 +80,11 @@ class Track:
     d: np.ndarray                  # (N,) image diameter, px (NaN = not measured)
     sig_uv: np.ndarray             # (N,) px
     d_kind: np.ndarray | None = None   # (N,) blob.KIND_MINOR (minor axis) or KIND_AREA (area-equivalent)
+    d_extra: np.ndarray | None = None  # (N,) px, further uncertainty of d (motion smear)
 
     def __post_init__(self) -> None:
+        if self.d_extra is None:
+            self.d_extra = np.zeros(len(self.t))
         if self.d_kind is None:
             self.d_kind = np.zeros(len(self.t), int)
 
@@ -86,7 +92,8 @@ class Track:
         return len(self.t)
 
     def subset(self, keep: np.ndarray) -> "Track":
-        return Track(self.frame[keep], self.t[keep], self.uv[keep], self.d[keep], self.sig_uv[keep], self.d_kind[keep])
+        return Track(self.frame[keep], self.t[keep], self.uv[keep], self.d[keep], self.sig_uv[keep], self.d_kind[keep],
+                     self.d_extra[keep])
 
 
 @dataclass
@@ -158,8 +165,9 @@ def model_diameter(P: np.ndarray, camera: Camera, kind: np.ndarray | int = 0) ->
                     2 * camera.f * BALL_RADIUS * np.sqrt(rho) / z ** 1.5)
 
 
-SMALL_BALL_PX = 10.0             # ball images smaller than this are centred to about 1 px, not the
-SMALL_BALL_SIG_PX = 0.8          # ~0.6 px their edge fit states (measured on synthetic clips): added in quadrature
+SMALL_BALL_PX = 10.0             # ball images smaller than this are centred less well than stated (measured on
+SMALL_BALL_SIG_PX = 0.6          # synthetic clips): this is added in quadrature
+MAX_NFEV = 100                   # a pitch converges in about 10; what is no pitch can wander for thousands
 HUBER_K = 2.5                    # image / size residuals beyond this many SDs are down-weighted
 
 
@@ -168,7 +176,8 @@ def _residuals(theta, t_ref, t, uv, sig_uv, d, sig_d, use_d, d_minor, cam_R, cam
     """Measurement residuals carry Huber weights (outlier detections); the physics priors stay quadratic so
     a bad detection cannot buy an impossible deceleration. theta[9] is the log of a size scale shared by
     every frame: the systematic part of the size error (blur, compression, how the ball's edge is judged)
-    must not be averaged away over a hundred frames as if it were noise."""
+    must not be averaged away over a hundred frames as if it were noise. An anchor (t, y, sigma_far, sigma_near) holds the ball near
+    y at time t, with separate widths for the mound side and the plate side of it."""
     p0, v0, a, log_k = theta[0:3], theta[3:6], theta[6:9], theta[9]
     dt = t - t_ref
     P = p0 + dt[:, None] * v0 + 0.5 * (dt * dt)[:, None] * a
@@ -185,10 +194,10 @@ def _residuals(theta, t_ref, t, uv, sig_uv, d, sig_d, use_d, d_minor, cam_R, cam
     s = np.linalg.norm(v_mid)
     a_par = (a + np.array([0.0, 0.0, G])) @ v_mid / max(s, 1e-6)
     r_drag = (a_par + k_drag * s * s) / (CD_SIGMA_FRAC * k_drag * s * s + 1e-6)
-    out = [r_img, r_size, behind, [r_drag, log_k / scale_sigma]]
-    for t_e, y_mean, y_sig in anchors:
+    out = [r_img, r_size, behind, [r_drag, (log_k - np.log(SIZE_SCALE_MEAN)) / scale_sigma]]
+    for t_e, y_mean, far, near in anchors:
         y_e = p0[1] + (t_e - t_ref) * v0[1] + 0.5 * (t_e - t_ref) ** 2 * a[1]
-        out.append([(y_e - y_mean) / y_sig])
+        out.append([(y_e - y_mean) / (far if y_e > y_mean else near)])
     return np.concatenate(out)
 
 
@@ -229,9 +238,11 @@ def initial_guess(track: Track, camera: Camera, setup: Setup) -> Trajectory:
 
 
 def fit_trajectory(track: Track, camera: Camera, setup: Setup, init: Trajectory | None = None,
-                   ext: tuple[float, float, float] | None = None, robust: bool = True,
-                   size_scale_sigma: float = SIZE_SCALE_SIGMA, catch: tuple[float, float, float] | None = None) -> Fit:
-    """ext and catch: (t, y_mean, y_sigma) priors on where the ball is along the line at time t."""
+                   ext: tuple[float, float, float, float] | None = None, robust: bool = True,
+                   size_scale_sigma: float = SIZE_SCALE_SIGMA,
+                   catch: tuple[float, float, float, float] | None = None) -> Fit:
+    """ext and catch: (t, y_mean, sigma toward the mound, sigma toward the plate) priors on where the ball is
+    along the line at time t."""
     if len(track) < 5:
         raise ValueError("at least five ball positions are needed")
     t = track.t
@@ -240,32 +251,30 @@ def fit_trajectory(track: Track, camera: Camera, setup: Setup, init: Trajectory 
     d = track.d
     n = len(t)
     use_d = np.isfinite(d) & (d >= SIZE_MIN_PX)
-    sig_d = SIZE_SIGMA_PX + SIZE_SIGMA_FLOOR * np.nan_to_num(d, nan=1.0)
+    sig_d = np.hypot(SIZE_SIGMA_PX + SIZE_SIGMA_FLOOR * np.nan_to_num(d, nan=1.0), track.d_extra)
     kind = track.d_kind
     w_img, w_size = np.ones(n), np.ones(n)
-    base = (t_ref, t, track.uv, track.sig_uv, d, sig_d, use_d, kind == 1, camera.R, camera.tvec, camera.f,
-            np.array([camera.cx, camera.cy]), camera.center, drag_k(setup.altitude_ft), float(0.5 * (t.min() + t.max())),
-            tuple(a for a in (ext, catch) if a is not None), size_scale_sigma)
-    theta = np.append(init.theta, 0.0)
-
     small = ~(np.nan_to_num(d, nan=0.0) >= SMALL_BALL_PX)
     sig_uv = np.where(small, np.hypot(track.sig_uv, SMALL_BALL_SIG_PX), track.sig_uv)
+    base = (t_ref, t, track.uv, sig_uv, d, sig_d, use_d, kind == 1, camera.R, camera.tvec, camera.f,
+            np.array([camera.cx, camera.cy]), camera.center, drag_k(setup.altitude_ft), float(0.5 * (t.min() + t.max())),
+            tuple(a for a in (ext, catch) if a is not None), size_scale_sigma)
+    theta = np.append(init.theta, np.log(SIZE_SCALE_MEAN))
+
     for _ in range(4 if robust else 1):
-        args = base[:3] + (sig_uv,) + base[4:] + (w_img, w_size)
-        sol = least_squares(_residuals, theta, args=args, method="trf", x_scale="jac", max_nfev=2000)
+        sol = least_squares(_residuals, theta, args=base + (w_img, w_size), method="trf", x_scale="jac",
+                            max_nfev=MAX_NFEV)
         theta = sol.x
         tr = Trajectory.from_theta(theta, t_ref)
         P = tr.pos(t)
-        uvm, _ = camera.project(P)
-        e_img = np.linalg.norm(uvm - track.uv, axis=1) / sig_uv
+        e_img = np.linalg.norm(camera.project(P)[0] - track.uv, axis=1) / sig_uv
         e_size = np.where(use_d, np.abs(np.exp(theta[9]) * model_diameter(P, camera, kind) - np.nan_to_num(d)) / sig_d,
                           0.0)
         w_img = np.sqrt(np.where(e_img <= HUBER_K, 1.0, HUBER_K / np.maximum(e_img, 1e-9)))
         w_size = np.sqrt(np.where(e_size <= HUBER_K, 1.0, HUBER_K / np.maximum(e_size, 1e-9)))
     traj = Trajectory.from_theta(theta, t_ref)
     P = traj.pos(t)
-    uvm, _ = camera.project(P)
-    err = np.linalg.norm(uvm - track.uv, axis=1)
+    err = np.linalg.norm(camera.project(P)[0] - track.uv, axis=1)
     inl = err <= np.maximum(4.0 * np.median(err) + 1.0, 3.0 * sig_uv)
     dm = model_diameter(P, camera, kind)
     size_ratio = float(np.median(d[use_d] / dm[use_d])) if use_d.any() else float("nan")
@@ -282,17 +291,25 @@ def fit_trajectory(track: Track, camera: Camera, setup: Setup, init: Trajectory 
                size_scale=float(np.exp(theta[9])), catch_prior_used=catch is not None)
 
 
-RELEASE_WINDOW_FT = 6.0          # first tracked point this close to the expected release = release seen...
-RELEASE_MAX_SIZE_SHIFT = 0.10    # ...unless anchoring there needs the ball sizes off by more than this
-RELEASE_LATE_FRAMES = 2.0        # the ball is first measured clear of the hand about two frames after release
-RELEASE_LATE_SIGMA_FRAMES = 1.2
+RELEASE_WINDOW_FT = 7.0          # first tracked point at most this far past the expected release = release seen
+ANCHORED_SIZE_SCALE = (0.87, 1.10)   # ...unless anchoring there needs measured ball sizes this far off
+RELEASE_BEHIND_FT = 2.0          # (a first point this far BEHIND the release can only be a size error, not a late start)
+RELEASE_LATE_S = 0.010           # the ball is first measured clear of the hand this long after release, plus half a
+RELEASE_LATE_SIGMA_S = 0.004     # frame on average: a time, not a number of frames
+LATE_START_SIGMA_FT = 1.5        # the first measurement may also come later than that, unnoticed
 
 
-CATCH_Y_FT = -0.5                # where the glove takes the ball: just behind the back tip of the plate...
-CATCH_SIGMA_FT = 1.0             # ...give or take a foot (catcher's set-up, reach)
-CATCH_WINDOW_FT = 5.0            # last tracked point this close to the glove = the ball was followed into it
+CATCH_Y_FT = -2.0                # where a glove takes the ball when nobody measured it: behind the back tip of the
+CATCH_SIGMA_FT = 2.0             # plate, give or take the catcher's set-up and reach
+CATCH_MEASURED_SIGMA_FT = 0.5    # a taped glove or net distance
+CATCH_VIEWS = ("release", "behind_pitcher")
+CATCH_WINDOW_FT = 7.0            # last tracked point this close to the glove = the ball was followed into it
 CATCH_EDGE_PX = 12.0             # a track ending this close to the picture's edge left the frame instead
 CATCH_MIN_TAIL_FRAMES = 3        # ...and one ending this close to the end of the clip just ran out of video
+
+
+def _sizes_agree(fit: Fit) -> bool:
+    return ANCHORED_SIZE_SCALE[0] <= fit.size_scale <= ANCHORED_SIZE_SCALE[1]
 
 
 @dataclass
@@ -303,11 +320,15 @@ class PitchFit:
     y_release_expected: float      # m
     release_source: str = "auto"   # auto (first tracked frame) | manual (set by the user) | estimated (not seen)
     caught: bool = False           # the catch anchored the far end of the flight
+    t_release_sigma: float = 0.0   # s
+    track: Track | None = None     # the measurements fitted (without those before a release the user picked)
 
-    def release_time(self, traj: Trajectory) -> float:
+    def release_time(self, traj: Trajectory, rng: np.random.Generator | None = None) -> float:
+        """With rng: a draw from what is not known about it (when the ball left the hand, or, if that was not
+        seen, how far in front of the rubber)."""
         if self.release_observed:
-            return self.t_release
-        t = traj.time_at_y(self.y_release_expected)
+            return self.t_release + (rng.normal(0.0, self.t_release_sigma) if rng else 0.0)
+        t = traj.time_at_y(self.y_release_expected + (rng.normal(0.0, EXTENSION_SIGMA_FT * FT) if rng else 0.0))
         return self.t_release if t is None else t
 
 
@@ -315,19 +336,19 @@ MANUAL_RELEASE_SIGMA_FRAMES = 0.7   # a release frame picked by eye
 
 
 def catch_anchor(track: Track, camera: Camera, setup: Setup, traj: Trajectory, check: bool = True,
-                 t_clip_end: float | None = None) -> tuple[float, float, float] | None:
-    """(t, y, sigma) for the last tracked frame if the ball was followed into the catcher's glove. Only for a
+                 t_clip_end: float | None = None) -> tuple[float, float, float, float] | None:
+    """(t, y, sigma, sigma) for the last tracked frame if the ball was followed into the catcher's glove. Only for a
     camera at the release looking down the line (the plate end of the flight is otherwise either sized well
     enough or hidden behind the catcher). The last sighting is up to one frame before the glove. With check,
     the track must end inside the picture, before the end of the clip (t_clip_end: the last frame searched;
     unknown = no catch), and within CATCH_WINDOW_FT of the glove by the unanchored fit, so a ball lost early,
     leaving the frame or still flying when the video stops is not pinned to the plate."""
-    if camera_view(camera, setup.distance_ft) != "release" or len(track) < 5:
+    if not setup.catcher or camera_view(camera, setup.distance_ft) not in CATCH_VIEWS or len(track) < 5:
         return None
     t_last = float(track.t[-1])
     dt_frame = float(np.median(np.diff(track.t)))
     step = float(np.linalg.norm(traj.vel(t_last))) * dt_frame
-    y_mean = CATCH_Y_FT * FT + 0.5 * step
+    y_mean = (CATCH_Y_FT if setup.catch_ft is None else -setup.catch_ft) * FT + 0.5 * step
     if check:
         if t_clip_end is None or t_clip_end - t_last < CATCH_MIN_TAIL_FRAMES * dt_frame:
             return None
@@ -336,7 +357,8 @@ def catch_anchor(track: Track, camera: Camera, setup: Setup, traj: Trajectory, c
             return None
         if abs(traj.pos(t_last)[1] - y_mean) > CATCH_WINDOW_FT * FT:
             return None
-    return t_last, y_mean, float(np.hypot(CATCH_SIGMA_FT * FT, 0.3 * step))
+    sig = float(np.hypot((CATCH_SIGMA_FT if setup.catch_ft is None else CATCH_MEASURED_SIGMA_FT) * FT, 0.3 * step))
+    return t_last, y_mean, sig, sig
 
 
 def fit_pitch(track: Track, camera: Camera, setup: Setup, init: Trajectory | None = None,
@@ -346,48 +368,53 @@ def fit_pitch(track: Track, camera: Camera, setup: Setup, init: Trajectory | Non
     release (pitching distance minus extension), the ball was followed out of the hand and the release
     distance becomes a constraint on the scale - the time-of-flight-over-a-known-distance measurement, which
     does not depend on how precisely the camera's focal length was solved or on the ball's apparent size.
-    The ball is measured clear of the hand about two frames after it leaves it, so the prior sits that far
-    down the flight. If anchoring there would need the ball sizes off by more than 10%, the track most
-    likely started late and the anchor is dropped. Filmed from behind the release, the end of the track is
-    anchored the same way at the catch (catch_anchor). `observed` and `caught` force the decisions (used to
-    keep them fixed across calibration samples; t_clip_end is the time of the last frame searched). `t_release_manual`, a release time the user picked,
-    anchors the release there instead."""
+    The ball is measured clear of the hand about a hundredth of a second after it leaves it, so the prior
+    sits that far down the flight, looser toward the plate, where a track that started a little late would
+    be. If anchoring there would need the ball sizes off by more than 10%, the track most likely started
+    late and the anchor is dropped; not so if the free fit puts the first point behind the release, where
+    no ball in flight can be. Filmed from behind the release, the end of the track is anchored the same way
+    at the catch (catch_anchor). `observed` and `caught` force the decisions (used to keep them fixed across
+    calibration samples; t_clip_end is the time of the last frame searched). `t_release_manual`, a release
+    time the user picked, anchors the release there instead, and the frames before it, with the ball still
+    in the hand, are left out."""
     y_exp = (setup.distance_ft - setup.extension_prior_ft) * FT
-    t_first = float(track.t[0])
     dt_frame = float(np.median(np.diff(track.t))) if len(track) > 1 else 1 / 240.0
+    if t_release_manual is not None:
+        flying = track.t >= t_release_manual - 0.25 * dt_frame
+        if flying.sum() >= 8:
+            track = track.subset(flying)
+    t_first = float(track.t[0])
     fit0 = fit_trajectory(track, camera, setup, init=init)
     catch = None
     if caught is None or caught:
         catch = catch_anchor(track, camera, setup, fit0.traj, check=caught is None, t_clip_end=t_clip_end)
-        if catch is not None and caught is None:
+        if catch is not None:
             fit_c = fit_trajectory(track, camera, setup, init=fit0.traj, catch=catch)
-            if abs(np.log(fit_c.size_scale)) > RELEASE_MAX_SIZE_SHIFT:
+            if caught is None and not _sizes_agree(fit_c):
                 catch = None
             else:
                 fit0 = fit_c
-        elif catch is not None:
-            fit0 = fit_trajectory(track, camera, setup, init=fit0.traj, catch=catch)
     got = catch is not None
     speed = float(np.linalg.norm(fit0.traj.vel(t_first)))
     if t_release_manual is not None:
-        sig = np.hypot(EXTENSION_SIGMA_FT * FT, MANUAL_RELEASE_SIGMA_FRAMES * dt_frame * speed)
-        fit1 = fit_trajectory(track, camera, setup, init=fit0.traj, ext=(t_release_manual, y_exp, sig), catch=catch)
-        return PitchFit(fit1, True, t_release_manual, y_exp, "manual", got)
-    late_m = RELEASE_LATE_FRAMES * dt_frame * speed
-    t_release = t_first - RELEASE_LATE_FRAMES * dt_frame
+        sig = float(np.hypot(EXTENSION_SIGMA_FT * FT, MANUAL_RELEASE_SIGMA_FRAMES * dt_frame * speed))
+        fit1 = fit_trajectory(track, camera, setup, init=fit0.traj, ext=(t_release_manual, y_exp, sig, sig), catch=catch)
+        return PitchFit(fit1, True, t_release_manual, y_exp, "manual", got, MANUAL_RELEASE_SIGMA_FRAMES * dt_frame, track)
+    late_s = RELEASE_LATE_S + 0.5 * dt_frame
+    late_sig = float(np.hypot(RELEASE_LATE_SIGMA_S, 0.29 * dt_frame))
+    late_m = late_s * speed
+    y_past = fit0.traj.pos(t_first)[1] + late_m - y_exp              # + = the first point is behind where it should be
     decide = observed is None
     if decide:
-        y_first = fit0.traj.pos(t_first)[1]
-        observed = abs(y_first + late_m - y_exp) <= RELEASE_WINDOW_FT * FT
-    if not observed:
-        t_rel = fit0.traj.time_at_y(y_exp)
-        return PitchFit(fit0, False, t_first if t_rel is None else t_rel, y_exp, "estimated", got)
-    sig = np.hypot(EXTENSION_SIGMA_FT * FT, RELEASE_LATE_SIGMA_FRAMES * dt_frame * speed)
-    fit1 = fit_trajectory(track, camera, setup, init=fit0.traj, ext=(t_first, y_exp - late_m, sig), catch=catch)
-    if decide and abs(np.log(fit1.size_scale)) > RELEASE_MAX_SIZE_SHIFT:
-        t_rel = fit0.traj.time_at_y(y_exp)
-        return PitchFit(fit0, False, t_first if t_rel is None else t_rel, y_exp, "estimated", got)
-    return PitchFit(fit1, True, t_release, y_exp, "auto", got)
+        observed = y_past >= -RELEASE_WINDOW_FT * FT
+    if observed:
+        sig = float(np.hypot(EXTENSION_SIGMA_FT * FT, late_sig * speed))
+        ext = (t_first, y_exp - late_m, sig, float(np.hypot(sig, LATE_START_SIGMA_FT * FT)))
+        fit1 = fit_trajectory(track, camera, setup, init=fit0.traj, ext=ext, catch=catch)
+        if not decide or y_past > RELEASE_BEHIND_FT * FT or _sizes_agree(fit1):
+            return PitchFit(fit1, True, t_first - late_s, y_exp, "auto", got, late_sig, track)
+    t_rel = fit0.traj.time_at_y(y_exp)
+    return PitchFit(fit0, False, t_first if t_rel is None else t_rel, y_exp, "estimated", got, late_sig, track)
 
 
 # ------------------------------------------------------------------------------------------ metrics
@@ -472,11 +499,12 @@ def _circ_sd(deg: np.ndarray) -> float:
 def metric_uncertainty(pf: PitchFit, track: Track, cameras: list[Camera], setup: Setup, n_noise: int = 40,
                        seed: int = 0) -> dict[str, float]:
     """One-SD uncertainty of the reported metrics: calibration (refit with every click-noise camera
-    sample, the release decision held fixed) and measurement noise (parameter covariance), combined in
-    quadrature."""
+    sample, the release decision held fixed) and measurement noise (parameter covariance, with the release
+    time or, if the release was not seen, the assumed extension drawn along), combined in quadrature."""
     fit = pf.fit
     base = pitch_metrics(fit.traj, setup, pf.release_time(fit.traj))
     calib: dict[str, list[float]] = {k: [] for k in METRIC_SD_KEYS}
+    track = track if pf.track is None else pf.track
     sub = track.subset(fit.inliers)
     for cam in cameras:
         try:
@@ -497,7 +525,7 @@ def metric_uncertainty(pf: PitchFit, track: Track, cameras: list[Camera], setup:
             draws = []
         for th in draws:
             tr = Trajectory.from_theta(th, fit.traj.t_ref)
-            m = pitch_metrics(tr, setup, pf.release_time(tr))
+            m = pitch_metrics(tr, setup, pf.release_time(tr, rng))
             for k in METRIC_SD_KEYS:
                 if k in m and m[k] is not None:
                     noise[k].append(m[k])

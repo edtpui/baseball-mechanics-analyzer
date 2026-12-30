@@ -126,7 +126,7 @@ def test_night_clip_with_mirrored_body_and_arm_lost_through_release(trials, refe
         ev = detect_events(prep.motion.t, kin, cal)
         return prep, kin, ev
 
-    _, _, clean = events(driveline_track(tr, "side", fps=60.0))
+    prep0, _, clean = events(driveline_track(tr, "side", fps=60.0))
     track = driveline_track(tr, "side", fps=60.0)
     ibr = int(np.argmin(np.abs(track.t - tr.events_s["br"])))
     for f in range(clean.fp + 1, clean.fp + 5):                       # mirrored body
@@ -148,7 +148,16 @@ def test_night_clip_with_mirrored_body_and_arm_lost_through_release(trials, refe
     assert ev.source["fp"] == "auto" and abs(ev.fp - clean.fp) <= 1, (ev.fp, clean.fp)
     assert ev.source["mer"] == "estimated" and ev.fp < ev.mer < ev.br
     assert prep.quality["arm_trust_visibility"] == 0.7
-    assert not kin["arm_valid"][clean.fp + 1:clean.fp + 5].any()
+    # the mirrored frames are recognised and un-mirrored: the arm there is where it is in the undamaged clip
+    wrist = MP["r_wrist"]
+    mirrored = np.arange(clean.fp + 1, clean.fp + 5)
+    off = np.linalg.norm(prep.image_smooth[mirrored, wrist] - prep0.image_smooth[mirrored, wrist], axis=1)
+    assert (off < 0.12 * prep.quality["leg_length_px"]).all(), off
+    # and the arm lost around release is put back close to where it really was
+    blurred = np.arange(ibr - 2, ibr + 8)
+    off = np.linalg.norm(prep.image_smooth[blurred, wrist] - prep0.image_smooth[blurred, wrist], axis=1)
+    assert np.isfinite(off).all() and np.median(off) < 0.15 * prep.quality["leg_length_px"], off
+    assert not prep.measured[blurred, wrist].any()
     assert not release_check(prep, kin, ev, reference)["fail"]
 
 

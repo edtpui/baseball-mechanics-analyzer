@@ -10,7 +10,9 @@ import uuid
 from pathlib import Path
 
 from ..jobs import Jobs, now
-from .pipeline import Options, options_dict, read_json, run
+from ..storage import read_json
+from . import pipeline
+from .pipeline import Options, options_dict, run
 
 
 def summary_of(result: dict) -> dict:
@@ -19,6 +21,7 @@ def summary_of(result: dict) -> dict:
             "fps": round(result["video"]["fps_effective"]),
             "camera_view": result["quality"]["camera_view"],
             "warnings": len(result["quality"]["warnings"]),
+            "analysis_version": result.get("analysis_version"),
             "predictions": {p["target"]: round(p["value"], 1) for p in result.get("predictions", []) if p["reportable"]}}
 
 
@@ -31,6 +34,9 @@ class SwingJobs(Jobs):
                          input_file=f"input{suffix}", options=options_dict(opts), status="uploading",
                          progress=0.0, stage="Uploading")
         return swing_id, d
+
+    def current_version(self) -> str:
+        return pipeline.__version__          # the name swing results are stamped with
 
     def update_summary(self, swing_id: str, result: dict) -> None:
         self._write_meta(swing_id, summary=summary_of(result))

@@ -78,6 +78,7 @@ class Events:
     pkh: int | None = None
     source: dict[str, str] = field(default_factory=dict)   # event -> auto | manual | estimated | missing
     notes: list[str] = field(default_factory=list)
+    release_in_clip: bool = True     # False: the clip ends before release, and its last frame stands in for it
 
     def as_dict(self) -> dict[str, int | None]:
         return {"pkh": self.pkh, "fp": self.fp, "mer": self.mer, "br": self.br}
@@ -100,8 +101,16 @@ def _argmax_in(x: np.ndarray, idx: np.ndarray) -> int | None:
     return int(idx[np.nanargmax(vals)])
 
 
-def detect_br(t: np.ndarray, wrist_speed: np.ndarray, calib: dict) -> tuple[int, int]:
-    """Return (br_index, peak_wrist_speed_index)."""
+HINT_RADIUS_S = 0.12      # release is looked for this close to where the motion prior places it
+
+
+def detect_br(t: np.ndarray, wrist_speed: np.ndarray, calib: dict, hint: float | None = None) -> tuple[int, int]:
+    """Return (br_index, peak_wrist_speed_index). With `hint` (release according to the motion prior) only the
+    speed near it counts: elsewhere in the clip a tracking glitch can be faster than the pitch."""
+    if hint is not None:
+        near = np.where(np.abs(t - hint) <= HINT_RADIUS_S, wrist_speed, np.nan)
+        if np.isfinite(near).any():
+            wrist_speed = near
     if not np.isfinite(wrist_speed).any():
         raise ValueError("throwing wrist was never tracked")
     peak = int(np.nanargmax(wrist_speed))
@@ -253,19 +262,31 @@ def _arm_tracked(arm_valid: np.ndarray, t: np.ndarray, lo_s: float, hi_s: float)
     return bool(idx.size) and bool(arm_valid[idx].all())
 
 
-def detect_events(t: np.ndarray, kin: dict[str, np.ndarray], calib: dict | None = None) -> Events:
+def detect_events(t: np.ndarray, kin: dict[str, np.ndarray], calib: dict | None = None,
+                  fixed: dict[str, int] | None = None) -> Events:
+    """All four events. `fixed` holds samples the user set by hand: they are kept, and the others are detected
+    around them."""
     c = {**DEFAULT_CALIBRATION, **(calib or {})}
+    fixed = {k: int(v) for k, v in (fixed or {}).items() if v is not None}
     notes: list[str] = []
-    source = {k: "auto" for k in EVENT_NAMES}
+    source = {k: "manual" if k in fixed else "auto" for k in EVENT_NAMES}
+    hint = kin.get("event_hint")
+    in_clip = "br" in fixed or hint is None or hint <= t[-1] + 0.5 * float(np.median(np.diff(t)))
+    arm_valid = kin.get("arm_valid")
 
-    br, peak = detect_br(t, kin.get("wrist_speed_bridged", kin["wrist_speed"]), c)
-    if t[peak] - t[0] < 0.25:
-        notes.append("Peak arm speed is within 0.25 s of the clip start; the clip may begin too late.")
-    if t[-1] - t[peak] < 0.05:
-        notes.append("Peak arm speed is at the very end of the clip; release may be cut off.")
+    if "br" in fixed:
+        br = fixed["br"]
+    else:
+        br, peak = detect_br(t, kin.get("wrist_speed_bridged", kin["wrist_speed"]), c, hint)
+        if t[peak] - t[0] < 0.25:
+            notes.append("Peak arm speed is within 0.25 s of the clip start; the clip may begin too late.")
+        if t[-1] - t[peak] < 0.05:
+            notes.append("Peak arm speed is at the very end of the clip; release may be cut off.")
 
-    def lower_body(br: int) -> tuple[int | None, int | None]:
-        pkh = detect_pkh(t, kin["knee_height"], br)
+    def lower_body(br: int, manual: bool = True) -> tuple[int | None, int | None]:
+        pkh = fixed.get("pkh", detect_pkh(t, kin["knee_height"], br))
+        if "fp" in fixed and manual:
+            return pkh, fixed["fp"]
         fp = detect_fp(t, kin["foot_speed"], kin["foot_pos"], br, pkh, c)
         contact = detect_contact(t, kin, br, pkh, c)
         if contact is not None:
@@ -274,47 +295,80 @@ def detect_events(t: np.ndarray, kin: dict[str, np.ndarray], calib: dict | None 
                 fp = fp_contact
         return pkh, fp
 
+    def arm_seen(i: int) -> bool:
+        return arm_valid is None or bool(arm_valid[max(0, i - 1):i + 2].all())
+
     pkh, fp = lower_body(br)
-    if "hand_ahead" in kin:
-        # Without a foot plant the rough release is far off (with the arm lost through release, the fastest
-        # movement left in the clip can be anywhere): search where foot plant usually is relative to it.
-        anchor = fp if fp is not None else _nearest(t, t[br] - c["fp_to_br_median_s"])
-        br_hand = detect_br_hand(t, kin["hand_ahead"], anchor, c)
-        extrapolated = br_hand is None
-        if extrapolated:
-            br_hand = release_from_last_tracked(t, kin["hand_ahead"], anchor, c)
-        if br_hand is not None and br_hand > anchor:
-            br = br_hand
-            pkh2, fp2 = lower_body(br)          # windows follow the final release time
-            if fp2 is not None and fp2 < br:
-                pkh, fp = pkh2, fp2
-            if extrapolated:
+    if "br" not in fixed:
+        by_hand, extrapolated = None, False
+        if "hand_ahead" in kin:
+            # Without a foot plant the rough release is far off (with the arm lost through release, the fastest
+            # movement left in the clip can be anywhere): search where foot plant usually is relative to it.
+            # A foot plant set by hand does not steer the search either: a slip there would move release with it.
+            auto_fp = lower_body(br, manual=False)[1]
+            anchor = auto_fp if auto_fp is not None else _nearest(t, t[br] - c["fp_to_br_median_s"])
+            by_hand = detect_br_hand(t, kin["hand_ahead"], anchor, c)
+            if by_hand is None:
+                extrapolated = True
+                by_hand = release_from_last_tracked(t, kin["hand_ahead"], anchor, c)
+            if by_hand is not None and by_hand <= anchor:
+                by_hand = None
+        if hint is not None and not (in_clip and kin.get("hand_timing", True) and by_hand is not None and not extrapolated
+                                     and arm_seen(by_hand)):
+            # The hand's position in the picture times release only for a camera square to the arm side that
+            # sees the arm. From anywhere else it is 10-50 ms off, while the whole body's motion places release
+            # within about 5 ms (median) from every side.
+            br = _nearest(t, hint)
+            if not in_clip:
                 source["br"] = "estimated"
+                notes.append("The clip ends before release, so its last frame stands in for it and the values at release are "
+                             "not reported. Upload a clip that runs to the end of the follow-through.")
+            elif not arm_seen(br):
+                source["br"] = "estimated"
+                notes.append("The throwing arm was too blurred to see at release, so release is timed from the motion "
+                             "of the rest of the body, using typical pitching mechanics (usually within a frame at "
+                             "60 fps). Check it on the video and correct it if needed.")
+        elif by_hand is not None:
+            br = by_hand
+            if extrapolated or not arm_seen(br):
+                source["br"] = "estimated"
+                if not extrapolated:
+                    # a straight line drawn across the blur crosses the release point late: the hand really
+                    # goes further forward and comes back
+                    br = _release_across_gap(t, kin["hand_ahead"], arm_valid, br, c)
                 notes.append("The throwing arm was blurred out of tracking from layback until after release, "
                              "so release is placed from the hand's last tracked position using Driveline's "
                              "typical arm path (on simulated Driveline pitches usually within 2 frames at 60 fps). "
                              "Check it on the video and correct it if needed.")
+        pkh2, fp2 = lower_body(br)              # windows follow the final release time
+        if fp2 is not None and fp2 < br:
+            pkh, fp = pkh2, fp2
 
     if pkh is None:
         source["pkh"] = "missing"
         notes.append("Peak knee height is not in the clip (the clip starts after the leg lift).")
-    if fp is None:
-        fp = _nearest(t, t[br] - c["fp_to_br_median_s"])
+    if "fp" not in fixed and (fp is None or fp >= br):
+        fp = max(0, min(_nearest(t, t[br] - c["fp_to_br_median_s"]), br - 1))
         source["fp"] = "estimated"
         notes.append("Lead-foot plant could not be detected; placed at the Driveline median "
                      f"{c['fp_to_br_median_s'] * 1000:.0f} ms before release.")
-    if pkh is not None and pkh >= fp:
+    foot_seen = kin.get("foot_seen")
+    if source["fp"] == "auto" and foot_seen is not None and not foot_seen[max(0, fp - 1):fp + 2].any():
+        source["fp"] = "estimated"
+        notes.append("The front foot was not seen when it landed; foot plant comes from its reconstructed path.")
+    if pkh is not None and pkh >= fp and "pkh" not in fixed:
         pkh = None
         source["pkh"] = "missing"
 
-    arm_valid = kin.get("arm_valid")
+    if "mer" in fixed:
+        return Events(fp=fp, mer=fixed["mer"], br=br, pkh=pkh, source=source, notes=notes, release_in_clip=in_clip)
     tracked = arm_valid is None or _arm_tracked(arm_valid, t, t[br] - 0.07, t[br] + 0.02)
     mer = detect_mer(t, kin["shoulder_er"], fp, br, kin.get("elbow_flexion")) if tracked else None
     if mer is not None and mer == fp and br - fp > 2:
         # A "maximum" on the first sample is the window edge, not a layback peak.
         mer = None
     if mer is None:
-        mer = _nearest(t, t[br] - c["mer_to_br_median_s"])
+        mer = max(min(_nearest(t, t[br] - c["mer_to_br_median_s"]), br), min(fp, br))
         source["mer"] = "estimated"
         if not tracked:
             notes.append("The throwing arm was blurred or untracked around release, so max layback is placed "
@@ -322,7 +376,17 @@ def detect_events(t: np.ndarray, kin: dict[str, np.ndarray], calib: dict | None 
                          "layback angles are not reported. Filming at 120-240 fps fixes this.")
         else:
             notes.append("Max external rotation could not be found between foot plant and release.")
-    return Events(fp=fp, mer=mer, br=br, pkh=pkh, source=source, notes=notes)
+    return Events(fp=fp, mer=mer, br=br, pkh=pkh, source=source, notes=notes, release_in_clip=in_clip)
+
+
+def _release_across_gap(t: np.ndarray, hand_ahead: np.ndarray, arm_valid: np.ndarray, br: int, calib: dict) -> int:
+    """Release from the last really tracked hand position before `br`, with Driveline's median arm path."""
+    path = calib.get("br_hand_path") or DEFAULT_CALIBRATION["br_hand_path"]
+    before = np.flatnonzero(arm_valid[:br] & np.isfinite(hand_ahead[:br]) & (t[:br] >= t[br] - 0.15))
+    if before.size == 0 or hand_ahead[before[-1]] >= calib["br_hand_ahead"]:
+        return br
+    i = int(before[-1])
+    return _nearest(t, t[i] + float(np.interp(max(hand_ahead[i], path["levels"][0]), path["levels"], path["dt_s"])))
 
 
 def validate_order(ev: Events, n: int) -> None:

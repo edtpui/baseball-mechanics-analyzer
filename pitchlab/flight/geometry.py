@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 from scipy.optimize import least_squares
+from scipy.special import ndtr
 
 FT = 0.3048
 IN = 0.0254
@@ -232,6 +233,7 @@ def _solve(obj: np.ndarray, img: np.ndarray, size: tuple[int, int],
             # pose puts the camera under the ground.
             C = np.array([xy[0], xy[1], height])
             target = obj.mean(axis=0)
+            taped = []
             for f in np.geomspace(0.25, 8.0, 28) * max(w, h):
                 z = (target - C) / np.linalg.norm(target - C)
                 x = np.cross(z, [0.0, 0.0, 1.0])
@@ -240,7 +242,10 @@ def _solve(obj: np.ndarray, img: np.ndarray, size: tuple[int, int],
                 # turn so the marks' centroid falls where it was clicked
                 off = np.array([(img[:, 0].mean() - cx) / f, (img[:, 1].mean() - cy) / f])
                 R = cv2.Rodrigues(np.array([off[1], -off[0], 0.0]))[0].T @ R
-                seeds.append(np.concatenate([[np.log(f)], cv2.Rodrigues(R)[0].ravel(), -R @ C]))
+                x0 = np.concatenate([[np.log(f)], cv2.Rodrigues(R)[0].ravel(), -R @ C])
+                taped.append((float(np.sum(_residuals(x0, obj, img, cx, cy, logf0, CLICK_SIGMA_PX, height, xy) ** 2)), x0))
+            taped.sort(key=lambda s: s[0])
+            seeds += [x0 for _, x0 in taped[:4]]
     out = None
     for x0 in seeds:
         try:
@@ -350,7 +355,8 @@ def calibration_from_dict(d: dict, n_samples: int = 32) -> Calibration:
 # instead of seven clicks. The clicks stay in the fit as a loose prior.
 RUBBER_THICKNESS = 1.0 * IN        # how far the slab stands out of the mound (front face seen from the plate)
 REFINE_BAND_PX = 5
-REFINE_PHOTO_SIGMA = 6.0           # grey levels of texture and noise along the outlines
+REFINE_PHOTO_SIGMA = 20.0          # grey levels; far above the noise, because neighbouring edge pixels err together
+                                   # (compression, turf) and must not outvote the tape and the clicks by their number
 REFINE_CLICK_SIGMA = 2.0           # px: the refinement may move a corner this far from its click at one SD
 REFINE_MAX_SHIFT_PX = 4.0          # larger moves mean the outlines locked onto something else: keep the clicks
 REFINE_SS = 4                      # supersampling of the rendered coverage
@@ -373,33 +379,49 @@ def _coverage(poly_uv: np.ndarray, x0: int, y0: int, w: int, h: int) -> np.ndarr
     return cv2.resize(m, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
 
-REFINE_EDGE_SIGMA = 0.7            # px: optics + compression blur of a real edge
+REFINE_EDGE_SIGMA = 0.7            # px: optics + compression blur of a real edge, where the fit starts from...
+REFINE_EDGE_SIGMA_LOG = 0.4        # ...and how far (log, one SD) this picture's own sharpness may be from it
 # passes of (edge sigma px, band half-width px): coarse-to-fine first, sharp-only as the fallback
-MIN_REFINE_OUTLINE_PX = 32.0      # smaller outlines are not refined at all
-SMALL_OUTLINE_PX = 60.0           # below this the blurred, wide coarse passes reach neighbouring chalk: sharp only
+MIN_REFINE_OUTLINE_PX = 20.0      # smaller outlines are not refined at all
+SMALL_OUTLINE_PX = 60.0           # below this the blurred, wide coarse passes reach neighbouring chalk: sharp first
 REFINE_SCHEDULES = (((2.0, 8), (1.2, 6), (0.7, 5), (0.7, 5)), ((0.7, 5), (0.7, 5)))
 
 
 def _soft_coverage(poly_uv: np.ndarray, xy: np.ndarray, sigma: float = REFINE_EDGE_SIGMA) -> np.ndarray:
-    """Smooth coverage of a convex polygon at pixel centres xy (N, 2): signed distance to the polygon
-    (largest distance past any edge line), through an error-function edge of width REFINE_EDGE_SIGMA.
-    Continuous in the vertices, so the camera can be optimised with ordinary derivatives."""
-    from scipy.special import erfc
+    """Coverage of a convex polygon at pixel centres xy (N, 2) of the pixel grid, blurred by a Gaussian of `sigma`
+    px and averaged over each pixel: the polygon is cut into thin rows, whose blurred extent is a product of
+    normal integrals. Right for a plate 3 px tall and at its pointed ends, where a distance to the nearest
+    edge is not (that made far plates fit 2-3% too narrow), and smooth in the vertices, so the camera can be
+    optimised with ordinary derivatives."""
     p = poly_uv
-    area2 = np.sum(p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1])
-    if area2 < 0:
-        p = p[::-1]
-    e = np.roll(p, -1, axis=0) - p
-    n = np.column_stack([e[:, 1], -e[:, 0]])                 # outward normals for counter-clockwise order (y down)
-    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
-    sd = ((xy[:, None, :] - p[None, :, :]) * n[None, :, :]).sum(axis=2).max(axis=1)
-    return 0.5 * erfc(sd / (np.sqrt(2.0) * sigma))
+    s = np.sqrt(sigma ** 2 + 1.0 / 12.0)                     # + the pixel's own width
+    y0, y1 = p[:, 1].min(), p[:, 1].max()
+    m = int(np.clip(4 * (y1 - y0), 24, 96))
+    h = (y1 - y0) / m
+    ys = y0 + (np.arange(m) + 0.5) * h
+    xl, xr = np.full(m, np.inf), np.full(m, -np.inf)
+    for a, b in zip(p, np.roll(p, -1, axis=0)):
+        if abs(b[1] - a[1]) < 1e-12:
+            continue
+        t = (ys - a[1]) / (b[1] - a[1])
+        k = (t >= 0) & (t <= 1)
+        x = a[0] + t[k] * (b[0] - a[0])
+        xl[k], xr[k] = np.minimum(xl[k], x), np.maximum(xr[k], x)
+    ok = xr > xl
+    ys, xl, xr = ys[ok], xl[ok], xr[ok]
+    ux, ix = np.unique(xy[:, 0], return_inverse=True)
+    uy, iy = np.unique(xy[:, 1], return_inverse=True)
+    wy = ndtr((ys + h / 2 - uy[:, None]) / s) - ndtr((ys - h / 2 - uy[:, None]) / s)
+    wx = ndtr((xr - ux[:, None]) / s) - ndtr((xl - ux[:, None]) / s)
+    return (wy @ wx.T)[iy, ix]
 
 
 def _refine_stage(cam0: Camera, img: np.ndarray, calib: Calibration, sigma: float = REFINE_EDGE_SIGMA,
                   band_px: int = REFINE_BAND_PX):
-    """One photometric pass: edge bands from `cam0`, Levenberg-Marquardt on the camera. Returns
-    (camera, least-squares result, camera_of, per-object contrast) or a reason string."""
+    """One photometric pass: edge bands from `cam0`, Levenberg-Marquardt on the camera and the sharpness of the
+    picture (left fixed, a softer or sharper picture is read as a taller or flatter plate, that is as a
+    higher or lower camera). Returns (camera, least-squares result, camera_of, per-object contrast) or a
+    reason string."""
     h_img, w_img = img.shape[:2]
     plate3d = plate_points()
     slab3d = _slab_corners(calib.distance_ft, calib.mound_in)
@@ -459,9 +481,12 @@ def _refine_stage(cam0: Camera, img: np.ndarray, calib: Calibration, sigma: floa
         sc[k] = 1e-6 / max(np.abs(moved - uv0).max(), 1e-12)
 
     def camera_of(x: np.ndarray) -> Camera:
-        p = x_base + x * sc
+        p = x_base + x[:7] * sc
         return Camera(f=float(np.exp(p[0])), cx=cam0.cx, cy=cam0.cy, rvec=p[1:4], tvec=p[4:7], width=cam0.width,
                       height=cam0.height)
+
+    def edge_of(x: np.ndarray) -> float:
+        return sigma * float(np.exp(REFINE_EDGE_SIGMA_LOG * x[7]))
 
     def photo_residuals(x: np.ndarray) -> np.ndarray:
         cam = camera_of(x)
@@ -471,12 +496,13 @@ def _refine_stage(cam0: Camera, img: np.ndarray, calib: Calibration, sigma: floa
             if poly is None:
                 out.append(np.full(len(vals), 50.0))
                 continue
-            cov = _soft_coverage(poly, pix, sigma)
+            cov = _soft_coverage(poly, pix, edge_of(x))
             A = np.column_stack([np.ones_like(cov), cov])
             coef, *_ = np.linalg.lstsq(A, vals, rcond=None)
             out.append((vals - A @ coef) / REFINE_PHOTO_SIGMA)
         uv, _ = cam.project(obj)
         out.append(((uv - clicks) / REFINE_CLICK_SIGMA).ravel())
+        out.append([x[7]])
         out.append([CLICK_SIGMA_PX * (np.log(cam.f) - logf0) / FOCAL_PRIOR_SIGMA_LOG])
         if height is not None:
             out.append([CLICK_SIGMA_PX * (cam.center[2] - height) / CAMERA_HEIGHT_SIGMA])
@@ -485,18 +511,14 @@ def _refine_stage(cam0: Camera, img: np.ndarray, calib: Calibration, sigma: floa
         return np.concatenate(out)
 
     def jac(x: np.ndarray) -> np.ndarray:
-        cols = []
-        for k in range(7):
-            e = np.zeros(7)
-            e[k] = 0.02
-            cols.append((photo_residuals(x + e) - photo_residuals(x - e)) / 0.04)
-        return np.column_stack(cols)
+        r0 = photo_residuals(x)
+        return np.column_stack([(photo_residuals(x + e) - r0) / 0.01 for e in 0.01 * np.eye(8)])
 
-    sol = least_squares(photo_residuals, np.zeros(7), jac=jac, method="lm", x_scale="jac", max_nfev=100)
+    sol = least_squares(photo_residuals, np.zeros(8), jac=jac, method="lm", x_scale="jac", max_nfev=100)
     cam = camera_of(sol.x)
     contrast = []
     for (xy, vals), poly in zip(blocks, polys(cam)):
-        cov = _soft_coverage(poly, xy, sigma)
+        cov = _soft_coverage(poly, xy, edge_of(sol.x))
         A = np.column_stack([np.ones_like(cov), cov])
         contrast.append(float(np.linalg.lstsq(A, vals, rcond=None)[0][1]))
     return cam, sol, camera_of, contrast
@@ -514,16 +536,16 @@ def refine_with_image(calib: Calibration, gray: np.ndarray, n_samples: int = 32,
     obj, clicks = calib.world_points, calib.image_points
     info: dict = {"used": False, "reason": "the outlines did not lock on clearly; the marks are used as clicked"}
     result = None
-    # wide bands can catch nearby chalk when the plate is tiny (filmed from behind the pitcher): if the
-    # coarse-to-fine schedule is not trusted, try sharp edges only, starting from the clicks
+    # wide bands can catch nearby chalk when the plate is tiny (filmed from behind the pitcher): sharp edges are
+    # tried first there, and coarse-to-fine only if they do not lock (a rough click beside a rubber 3 px tall)
     widths = [float(np.ptp(cam0.project(pts)[0], axis=0).max()) for pts in
               ([plate_points(), rubber_points(calib.distance_ft, calib.mound_in)] if calib.has_rubber else [plate_points()])]
     if min(widths) < MIN_REFINE_OUTLINE_PX:
-        # measured on synthetic fields: a plate ~25 px wide refines to a steady 6% focal-length bias, worse than
-        # the clicks it starts from; at ~37 px the refinement is still the better of the two
+        # checked on synthetic fields down to 24 px wide (720p): there it still cuts the focal-length error from
+        # 2.6% to under 1%
         return calib, {"used": False, "reason": f"home plate is only {min(widths):.0f} px wide in the picture, too small "
                                                 f"to match its outline (film at 1080p or closer)"}
-    schedules = REFINE_SCHEDULES if min(widths) >= SMALL_OUTLINE_PX else REFINE_SCHEDULES[1:]
+    schedules = REFINE_SCHEDULES if min(widths) >= SMALL_OUTLINE_PX else REFINE_SCHEDULES[::-1]
     for schedule in schedules:
         cam = cam0
         stage = None
@@ -554,7 +576,7 @@ def refine_with_image(calib: Calibration, gray: np.ndarray, n_samples: int = 32,
     # uncertainty: parameter covariance of the photometric fit
     try:
         J = sol.jac
-        dof = max(1, len(sol.fun) - 7)
+        dof = max(1, len(sol.fun) - len(sol.x))
         s2 = max(1.0, 2 * sol.cost / dof)
         cov = np.linalg.pinv(J.T @ J) * s2
         rng = np.random.default_rng(seed)

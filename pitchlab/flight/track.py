@@ -10,15 +10,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
+from typing import Iterator
 
 import numpy as np
 
 from .detect import D, DKIND, REFINED, U, V, FrameCandidates
 from .geometry import FT, MPH, PLATE_FRONT_Y, Camera
-from .trajectory import Fit, Setup, Track, fit_trajectory, model_diameter
+from .trajectory import Fit, Setup, Track, fit_trajectory, model_diameter, pitch_metrics
 
 MIN_TRACKLET = 4
-MIN_EXTENT_PX = 8.0           # a tracklet must cross at least this much of the picture
+MIN_EXTENT_PX = 8.0           # a tracklet must get at least this far across the picture
+MAX_TRIED = 24                # longest moving tracklets fitted as a pitch...
+MAX_PAIRED = 10               # ...and, if none is one, in pairs
 MAX_GAP = 2
 MAX_SEED_STEP = 0.09          # fraction of the image diagonal a ball can move between frames
 
@@ -145,38 +149,136 @@ def plausible(fit: Fit, track: Track, setup: Setup) -> tuple[bool, str]:
     return True, ""
 
 
-def select_track(frames: list[FrameCandidates], tracklets: list[Tracklet], camera: Camera,
-                 setup: Setup) -> tuple[Track, Fit, list[str]] | None:
-    """The pitch: the most supported tracklet that fits as one, plus the tracklets on its trajectory."""
-    notes: list[str] = []
-    ranked = sorted(tracklets, key=lambda tl: -len(tl.nodes))[:8]
-    valid: list[tuple[int, Tracklet, Track, Fit]] = []
-    for tl in ranked:
-        if len(tl.nodes) < 5:
-            continue
-        tr = _track_of(frames, tl.nodes)
-        # something that stays on one pixel fits "a pitch straight down a camera ray" perfectly (a planted foot,
-        # a fielder standing still); a ball in flight always crosses the picture
-        extent = float(np.linalg.norm(np.ptp(tr.uv, axis=0)))
-        d_med = float(np.nanmedian(tr.d)) if np.isfinite(tr.d).any() else 0.0
-        if extent < max(MIN_EXTENT_PX, d_med):
-            continue
+JOIN_PX = 2.5                 # two pieces make one flight if this share of each lies this close to a common fit
+JOIN_SHARE = 0.8
+MAX_LIFT = 0.5                # lift coefficient: 0.2-0.3 for a well-spun fastball
+MAX_BREAK_IN = 35.0           # induced vertical or horizontal break at 60 ft 6 in
+
+
+def net_shift(uv: np.ndarray) -> float:
+    """How far (px) a track got: median of its last quarter from the median of its first. Unlike its extent, a
+    blob that only jitters on the spot has none."""
+    q = max(1, len(uv) // 4)
+    return float(np.linalg.norm(np.median(uv[-q:], axis=0) - np.median(uv[:q], axis=0)))
+
+
+def check_pitch(fit: Fit, track: Track, setup: Setup, t_release: float) -> tuple[bool, str]:
+    """Is this final fit a possible pitch? Asked of every result before anyone sees it."""
+    if net_shift(track.uv) < MIN_EXTENT_PX:
+        return False, "the tracked object stays in one place"
+    ok, why = plausible(fit, track, setup)
+    if not ok:
+        return False, why
+    m = pitch_metrics(fit.traj, setup, t_release)
+    if m.get("ivb_in") is None:
+        return False, "never reaches the plate"
+    if m["lift_coefficient"] > MAX_LIFT or max(abs(m["ivb_in"]), abs(m["hb_in"])) > MAX_BREAK_IN:
+        return False, "curves more than a baseball can"
+    if not (0.0 <= m["extension_ft"] <= 11.0):
+        return False, "released too far from the rubber"
+    return True, ""
+
+
+def _fit_core(frames: list[FrameCandidates], nodes: list[tuple[int, int]], camera: Camera,
+              setup: Setup) -> tuple[list[tuple[int, int]], Track, Fit] | None:
+    """Fit a tracklet as a pitch. If it is not one, try again without its first frames: a chain often starts on
+    something that stands still near the hand and only then follows the ball."""
+    nodes = sorted(nodes)
+    n = len(nodes)
+    uv = _track_of(frames, nodes).uv
+    step = np.linalg.norm(np.diff(uv, axis=0), axis=1)
+    still = 0
+    while still < n // 3 and step[still] < 0.25 * np.median(step[still + 1:still + 11]):
+        still += 1
+    cuts = sorted({0, still, *(still + int(np.ceil(f * n)) for f in (0.05, 0.1, 0.2))})
+    for cut in cuts:
+        kept = nodes[cut:]
+        if len(kept) < 5:
+            break
+        tr = _track_of(frames, kept)
+        if net_shift(tr.uv) < MIN_EXTENT_PX:
+            break
         try:
-            fit = fit_trajectory(tr, camera, setup, size_scale_sigma=SELECT_SIZE_SCALE_SIGMA, robust=False)
+            fit = fit_trajectory(tr, camera, setup, size_scale_sigma=SELECT_SIZE_SCALE_SIGMA, robust=cut > 0)
         except (ValueError, np.linalg.LinAlgError):
             continue
-        ok, why = plausible(fit, tr, setup)
-        if ok:
-            valid.append((int(fit.inliers.sum()), tl, tr, fit))
-    if not valid:
-        return None
+        if plausible(fit, tr, setup)[0]:
+            return kept, tr, fit
+    return None
+
+
+def pitch_tracks(frames: list[FrameCandidates], tracklets: list[Tracklet], camera: Camera,
+                 setup: Setup) -> Iterator[tuple[Track, Fit, list[str]]]:
+    """Every chain that fits as a pitch, the best supported first, each with the tracklets on its trajectory."""
+    # something that stays on one pixel fits "a pitch straight down a camera ray" perfectly (a planted foot, a
+    # fielder standing still) and is seen for longer than any ball: it goes before the longest are picked
+    moving = [tl for tl in tracklets if len(tl.nodes) >= 5 and net_shift(_track_of(frames, tl.nodes).uv) >= MIN_EXTENT_PX]
+    valid: list[tuple[int, list[tuple[int, int]], Track, Fit]] = []
+    moving = sorted(moving, key=lambda tl: -len(tl.nodes))
+    for tl in moving[:MAX_TRIED]:
+        got = _fit_core(frames, tl.nodes, camera, setup)
+        if got is not None:
+            valid.append((int(got[2].inliers.sum()), *got))
+    if not valid:                # the flight in two pieces, neither of which says enough about it alone
+        for a, b in combinations(moving[:MAX_PAIRED], 2):
+            if set(a.frames()) & set(b.frames()):
+                continue
+            nodes = sorted(a.nodes + b.nodes)
+            tr = _track_of(frames, nodes)
+            try:
+                fit = fit_trajectory(tr, camera, setup, size_scale_sigma=SELECT_SIZE_SCALE_SIGMA, robust=False)
+            except (ValueError, np.linalg.LinAlgError):
+                continue
+            if plausible(fit, tr, setup)[0] and _follows(fit, tr, camera).mean() >= JOIN_SHARE:
+                valid.append((int(fit.inliers.sum()), nodes, tr, fit))
     valid.sort(key=lambda v: -v[0])
-    _, core, track, fit = valid[0]
-    nodes = set(core.nodes)
-    # absorb other tracklets lying on this trajectory
-    for tl in sorted(tracklets, key=lambda t: -len(t.nodes)):
-        if tl is core or set(tl.nodes) & nodes:
+    for k, (_, core, track, fit) in enumerate(valid):
+        track, fit = _absorb(frames, tracklets, core, fit, camera, setup)
+        notes: list[str] = []
+        t_main = fit.traj.time_at_y(PLATE_FRONT_Y)
+        for j, (_, _, _, other) in enumerate(valid):
+            t_other = other.traj.time_at_y(PLATE_FRONT_Y)
+            if j != k and t_main is not None and t_other is not None and abs(t_other - t_main) > 0.3:
+                notes.append("More than one ball flight was found; the best-supported one is analysed.")
+                break
+        yield track, fit, notes
+
+
+def _follows(fit: Fit, track: Track, camera: Camera) -> np.ndarray:
+    """(N,) bool: which points lie on the fitted flight."""
+    P = fit.traj.pos(track.t)
+    err = np.linalg.norm(camera.project(P)[0] - track.uv, axis=1)
+    return err <= np.maximum(JOIN_PX, 0.2 * model_diameter(P, camera))
+
+
+def _absorb(frames: list[FrameCandidates], tracklets: list[Tracklet], core: list[tuple[int, int]], fit: Fit,
+            camera: Camera, setup: Setup) -> tuple[Track, Fit]:
+    """Add the other tracklets lying on this trajectory, and those that make one flight with it: the ball is lost
+    while it passes in front of the pitcher, and either piece alone is too short to say where the other should be."""
+    nodes = set(core)
+
+    def joined(tl: Tracklet) -> tuple[Track, Fit] | None:
+        merged = _track_of(frames, list(nodes | set(tl.nodes)))
+        try:
+            f = fit_trajectory(merged, camera, setup, init=fit.traj, size_scale_sigma=SELECT_SIZE_SCALE_SIGMA, robust=False)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        return (merged, f) if plausible(f, merged, setup)[0] else None
+
+    for tl in sorted((tl for tl in tracklets if net_shift(_track_of(frames, tl.nodes).uv) >= MIN_EXTENT_PX),
+                     key=lambda t: -len(t.nodes))[:MAX_TRIED]:
+        if set(tl.frames()) & {f for f, _ in nodes}:
             continue
+        got = joined(tl)
+        if got is None:
+            continue
+        merged, f = got
+        ok = _follows(f, merged, camera)
+        new = np.isin(merged.frame, [frames[i].index for i in tl.frames()])
+        if min(ok[new].mean(), ok[~new].mean()) >= JOIN_SHARE:
+            fit = f
+            nodes |= set(tl.nodes)
+    for tl in sorted(tracklets, key=lambda t: -len(t.nodes)):
         frames_taken = {f for f, _ in nodes}
         if any(f in frames_taken for f, _ in tl.nodes):
             continue
@@ -186,18 +288,14 @@ def select_track(frames: list[FrameCandidates], tracklets: list[Tracklet], camer
         err = np.linalg.norm(uvm - tr2.uv, axis=1)
         d_pred = model_diameter(P, camera)
         if np.all(z > 0) and np.all(err <= np.maximum(4.0, 0.5 * d_pred)):
-            nodes |= set(tl.nodes)
-            merged = _track_of(frames, list(nodes))
-            try:
-                fit = fit_trajectory(merged, camera, setup, init=fit.traj, size_scale_sigma=SELECT_SIZE_SCALE_SIGMA,
-                                     robust=False)
-            except (ValueError, np.linalg.LinAlgError):
-                break
-    track = _track_of(frames, list(nodes))
-    t_main = fit.traj.time_at_y(PLATE_FRONT_Y)
-    for _, _, _, other in valid[1:]:
-        t_other = other.traj.time_at_y(PLATE_FRONT_Y)
-        if t_main is not None and t_other is not None and abs(t_other - t_main) > 0.3:
-            notes.append("More than one ball flight was found; the best-supported one is analysed.")
-            break
-    return track, fit, notes
+            got = joined(tl)
+            if got is not None:
+                fit = got[1]
+                nodes |= set(tl.nodes)
+    return _track_of(frames, list(nodes)), fit
+
+
+def select_track(frames: list[FrameCandidates], tracklets: list[Tracklet], camera: Camera,
+                 setup: Setup) -> tuple[Track, Fit, list[str]] | None:
+    """The pitch: the most supported tracklet that fits as one, plus the tracklets on its trajectory."""
+    return next(pitch_tracks(frames, tracklets, camera, setup), None)
