@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import MAX_UPLOAD_MB
 from ..jobs import NotFound
+from ..drills import recommend
 from ..storage import read_json
 from ..video_io import ALLOWED_EXTENSIONS
 from .coaching import LLMUnavailable, claude_report
@@ -135,6 +136,7 @@ def make_router(jobs: SwingJobs) -> APIRouter:
         rp = jobs.path(swing_id) / "result.json"
         if meta.get("status") == "done" and rp.exists():
             out["result"] = read_json(rp)
+            out["result"]["drills"] = recommend("swing", out["result"])
             out["outdated"] = jobs.outdated(meta, out["result"])
         return out
 
@@ -163,6 +165,7 @@ def make_router(jobs: SwingJobs) -> APIRouter:
             jobs.update_summary(swing_id, result)
             if outdated:                            # the new numbers still stand on the old version's pose estimation
                 jobs._write_meta(swing_id, old_pose=True)
+            result = result | {"drills": recommend("swing", result)}
             return {"meta": jobs.meta(swing_id), "result": result, "outdated": outdated}
 
     @r.post("/{swing_id}/rerun", status_code=202)

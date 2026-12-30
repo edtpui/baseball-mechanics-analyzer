@@ -34,6 +34,20 @@ requests; the system sans and monospace stand in. The styles are `pitchlab/stati
 spacing), `base.css` (resets and accessibility defaults) and `app.css` (the screens); `app.css` opens with the
 Hallmark stamp, and `.hallmark/log.json` records the redesign.
 
+**First visit:** a one-minute tour explains the three tools, how to film and what to fill in; the first finished result
+opens a second one on how to read it. Each shows once per browser (localStorage `bma-tour-intro`, `bma-tour-results`); the
+header's **Tour** button replays the one for the page you are on.
+
+**Recommended drills:** pitching and swing results end with drills for every number outside the middle half of the lab
+group on the side that is usually a fault. Each gets three, then a drill that already appeared further up is removed and named
+instead. Numbers rated low are included after the reliable ones, under a "Low confidence" warning. When an area rests on an
+event that was estimated, or on foot plant below 100 fps, it says to check that event first. The 290 drills in
+`pitchlab/drill_library.json` all come from Driveline Baseball or Tread Athletics, reworded, with a link to where each is taught
+and whether the source names that purpose (`stated`) or it was inferred. For the few numbers with under three drills, the
+rest are borrowed from the closest related fault and say so. The matching is in `pitchlab/drills.py`; it runs when a result
+is opened, so older analyses have it too. Neither organisation is affiliated with this project, and nothing here measures
+whether a drill changes a metric.
+
 ## Run it
 
 ```powershell
@@ -529,6 +543,7 @@ pitchlab/            analysis package + FastAPI server (server.py) + static web 
   reference.py       percentiles, display mapping, confidence
   model.py           velocity / elbow-torque models
   coaching.py        rule findings + Claude report
+  drills.py, drill_library.json  which number gets which drills, and the sourced drill library
   pipeline.py, jobs.py, render.py, video_io.py
   flight/            pitch tracking: geometry (camera), detect/blob/track/measure (ball), trajectory, spin,
                      render (tracer, seam strip), pipeline, jobs, api (routes under /api/flights)
@@ -536,6 +551,7 @@ pitchlab/            analysis package + FastAPI server (server.py) + static web 
   swing/             swing mechanics: preprocess, events, kinematics, metrics, driveline, reference, model,
                      coaching, render, pipeline, jobs, api (routes under /api/swings)
   static/swing.js    swing pages (list, upload, results, hitting reference)
+  static/drills.js, tour.js   the drills section and the first-visit tour
   static/tokens.css, base.css, app.css   the Console theme's tokens, the base rules, the screens
 scripts/             fetch_assets.py, build_reference.py (pitching); swing_fetch_assets.py, swing_build_reference.py
 tests/               pytest suite (synthetic skeletons, virtual-camera Driveline clips, API, rendering;

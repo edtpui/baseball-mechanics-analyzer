@@ -100,7 +100,7 @@ export function flightViews(h) {
       el("label", { class: "f", text: "Behind the plate" }), catcher.row,
       el("div", { class: "help", text: CATCH_HELP }),
       el("div", { class: "sep", text: "Capture" }),
-      el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row" }, n("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
+      el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row", "data-tour": "capture" }, n("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
       el("div", { class: "help", text: "Leave empty unless the clip is a slow-motion export that plays slowed down; then enter the rate it was filmed at (e.g. 240)." }),
       el("label", { class: "f", text: "Trim (seconds)" }), el("div", { class: "row" }, n("trim_start_s", { min: 0, placeholder: "start" }), "to", n("trim_end_s", { min: 0, placeholder: "end" })),
       el("div", { class: "help", text: "Optional. Keep about 1 s before release to 0.5 s after the catch; at most 10 s at 240 fps." }),
@@ -553,7 +553,7 @@ export function flightViews(h) {
       try { const out = await api(`/api/flights/${id}/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ frame }) }); refresh(out); }
       catch (e) { relStatus.textContent = e.message; }
     };
-    const relRow = el("div", { class: "release-row" },
+    const relRow = el("div", { class: "release-row", "data-tour": "events" },
       el("span", {}, el("strong", { text: "Release: " }), rel.frame != null ? `frame ${rel.frame - tr.first_frame + 1}` : "–", el("span", { class: "muted small", text: ` (${relText})${catchText}` })),
       el("button", { class: "ghost", text: "Go to", disabled: rel.frame == null, onclick: () => seek(rel.frame - tr.first_frame) }),
       el("button", { class: "secondary", text: "Set release here", title: "Step to the frame where the ball leaves the hand (keys , and .) and click", onclick: () => setRel(tr.first_frame + current()) }),
@@ -579,7 +579,7 @@ export function flightViews(h) {
       tile("Release point", `${num(p.release_height_ft)} ft`, `height${sd(u.release_height_ft)} · side ${num(Math.abs(p.release_side_ft))} ft ${p.release_side_ft >= 0 ? "1B" : "3B"}${sd(u.release_side_ft)} · extension ${num(p.extension_ft)} ft${rel.observed ? sd(u.extension_ft) : " (assumed: release not seen)"}`),
       tile("Location", p.strike ? "Strike" : "Ball", `${num(Math.abs(p.plate_x_in))} in ${p.plate_x_in >= 0 ? "1B side" : "3B side"} of centre${sd(u.plate_x_in)}, ${num(p.plate_z_in)} in high${sd(u.plate_z_in)}`));
     const warnings = r.quality.warnings || [];
-    const warnBlock = warnings.length ? el("div", { style: "margin-top:4px" }, el("h3", { text: `Notes (${warnings.length})`, style: "margin-bottom:4px" }),
+    const warnBlock = warnings.length ? el("div", { style: "margin-top:4px", "data-tour": "warnings" }, el("h3", { text: `Notes (${warnings.length})`, style: "margin-bottom:4px" }),
       el("ul", { class: "warnings" }, warnings.map(w => el("li", { text: w })))) : el("p", { class: "small muted", text: "No warnings." });
 
     // details
@@ -605,7 +605,7 @@ export function flightViews(h) {
       ...(stale ? [el("div", { class: "notice", role: "note" }, el("p", {}, el("strong", { text: stale[0] }), stale[1]),
         el("div", { class: "row" }, el("button", { text: "Run again", onclick: () => rerun(meta, refresh) })))] : []),
       el("div", { class: "top-grid" },
-        el("section", { class: "block player" }, video, controls, relRow),
+        el("section", { class: "block player", "data-tour": "player" }, video, controls, relRow),
         el("section", { class: "block" }, tiles, warnBlock)),
       el("div", { class: "flight-grid" },
         section("Location", `zone ${fmtNum(r.setup.zone_bottom_in, 0)}-${fmtNum(r.setup.zone_top_in, 0)} in`, zonePlot(p, r.setup)),

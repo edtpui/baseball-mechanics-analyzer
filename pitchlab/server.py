@@ -29,6 +29,7 @@ from .swing.config import ANALYSES_DIR as SWINGS_DIR
 from .swing.jobs import SwingJobs
 from .pipeline import Options, recompute_with_events
 from .reference import ReferenceMissing, get_reference
+from .drills import recommend
 from .storage import read_json
 from .video_io import ALLOWED_EXTENSIONS
 
@@ -191,6 +192,7 @@ def get_analysis(analysis_id: str) -> dict:
     rp = jobs.path(analysis_id) / "result.json"
     if meta.get("status") == "done" and rp.exists():
         out["result"] = read_json(rp)
+        out["result"]["drills"] = recommend("pitching", out["result"])
         out["outdated"] = jobs.outdated(meta, out["result"])
     return out
 
@@ -243,6 +245,7 @@ def edit_events(analysis_id: str, body: EventEdit) -> dict:
         jobs.update_summary(analysis_id, result)
         if outdated:                            # the new numbers still stand on the old version's pose estimation
             jobs._write_meta(analysis_id, old_pose=True)
+        result = result | {"drills": recommend("pitching", result)}
         return {"meta": jobs.meta(analysis_id), "result": result, "outdated": outdated}
 
 

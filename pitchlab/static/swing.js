@@ -1,3 +1,4 @@
+import { drillsBlock } from "./drills.js";
 // Swing mechanics: one swing from a slow-motion clip, compared with Driveline's hitters. Views: list, upload,
 // progress, results, reference. The helpers (el, api, section, ...) come from app.js so every section of the
 // app looks and behaves the same.
@@ -84,7 +85,7 @@ export function swingViews(h) {
       el("label", { class: "f", text: "Batting side" }), radioGroup("bats", [["auto", "Detect"], ["R", "Right"], ["L", "Left"]], "auto"),
       el("label", { class: "f", text: "Camera position" }),
       radioGroup("alignment", [["square", "Square to the pitcher-plate line (side-on or straight behind)"], ["angled", "Angled / not sure"]], "square"),
-      el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row" }, num("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
+      el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row", "data-tour": "capture" }, num("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
       el("div", { class: "help", text: CAPTURE_HELP }),
       el("label", { class: "f", text: "Trim (seconds)" }), el("div", { class: "row" }, num("trim_start_s", { min: 0, placeholder: "start" }), "to", num("trim_end_s", { min: 0, placeholder: "end" })),
       el("div", { class: "help", text: "Optional. Keep about 1 s before the stride starts to 0.5 s after contact." }),
@@ -92,7 +93,7 @@ export function swingViews(h) {
       el("select", { name: "model" }, el("option", { value: "full", text: "Full (default)" }),
         el("option", { value: "heavy", text: "Heavy - most accurate, about 2x slower" }), el("option", { value: "lite", text: "Lite - fastest, least accurate" })),
       el("div", { class: "sep", text: "Hitter (optional - height enables hand speed in mph; height and weight enable the bat-speed estimate)" }),
-      el("label", { class: "f", text: "Height" }), body.height,
+      el("label", { class: "f", text: "Height" }), (body.height.dataset.tour = "body", body.height),
       el("label", { class: "f", text: "Weight" }), body.weight,
       el("label", { class: "f", text: "Bat speed (sensor)" }), el("div", { class: "row" }, num("bat_speed_mph", { min: 30, max: 110 }), el("span", { class: "muted small", text: "mph from a bat sensor (used to pick the comparison group)" })),
       el("label", { class: "f", text: "Level" }), el("select", { name: "level" }, LEVELS.map(([v, t]) => el("option", { value: v, text: t }))),
@@ -206,6 +207,8 @@ export function swingViews(h) {
     // timeline_ms is exact on clips with a varying frame rate; results from before 0.2 lack it
     const msOf = k => r.timeline_ms?.[k] ?? ((k - ctSample) / fpsEff) * 1000;
 
+    const goTo = e => { seek(r.events[e].sample); video.scrollIntoView({ block: "center" }); };
+
     // ---- video + events
     const video = el("video", { src: `/api/swings/${id}/overlay.mp4`, controls: true, playsInline: true, muted: true, preload: "auto" });
     const nFrames = r.overlay.frames;
@@ -279,7 +282,7 @@ export function swingViews(h) {
     });
     renderEvents();
 
-    const eventsBlock = el("div", {},
+    const eventsBlock = el("div", { "data-tour": "events" },
       stackTable(el("table", { class: "events-table" }, el("thead", {}, el("tr", {}, ["Event", "Frame", "From contact", "Source", ""].map(h => el("th", { text: h })))), evBody), 0, [4]),
       el("div", { class: "row", style: "display:flex;gap:10px;align-items:center;margin-top:8px" }, recompute,
         el("button", { class: "secondary", text: "Reset", onclick: () => { for (const k of EVENT_ORDER) edits[k] = r.events[k] ? r.events[k].sample : null; renderEvents(); } }),
@@ -306,7 +309,7 @@ export function swingViews(h) {
       el("div", { class: "sub", text: `${r.quality.camera_view} view, ${sideName(r.athlete.bats)}-handed hitter, ${r.video.width}×${r.video.height}` })));
 
     const warnings = r.quality.warnings || [];
-    const warnBlock = warnings.length ? el("div", { style: "margin-top:4px" }, el("h3", { text: `Data-quality warnings (${warnings.length})`, style: "margin-bottom:4px" }),
+    const warnBlock = warnings.length ? el("div", { style: "margin-top:4px", "data-tour": "warnings" }, el("h3", { text: `Data-quality warnings (${warnings.length})`, style: "margin-bottom:4px" }),
       el("ul", { class: "warnings" }, warnings.map(w => el("li", { text: w })))) : el("p", { class: "small muted", text: "No data-quality warnings." });
 
     // ---- key frames
@@ -351,11 +354,12 @@ export function swingViews(h) {
     destroyers.push(() => charts.forEach(c => c.destroy()));
     const csv = el("button", { class: "secondary", text: "Download time series (CSV)", onclick: () => downloadCsv(s, r, meta) });
 
+    metricsBlock.dataset.tour = "metrics";
     root.replaceChildren(
       headRow(meta),
       ...(outdated ? [outdatedNotice(h, again)] : []),       // the DOM would print a null
       el("div", { class: "top-grid" },
-        el("section", { class: "block player" }, video, controls, overlayLegend(el, r.quality.tracking), el("div", { style: "margin-top:14px" }, eventsBlock)),
+        el("section", { class: "block player", "data-tour": "player" }, video, controls, overlayLegend(el, r.quality.tracking), el("div", { style: "margin-top:14px" }, eventsBlock)),
         el("section", { class: "block" }, tiles, warnBlock)),
       section("Key positions", "click a frame to jump the video there", kf),
       metricsBlock,
@@ -366,6 +370,7 @@ export function swingViews(h) {
       section("Joint angles", null, multiples, el("div", { style: "margin-top:10px" }, csv)),
       predictionsBlock(r.predictions || []),
       coachingBlock(id, r),
+      drillsBlock(h, r.drills, goTo) || "",
       qualityDetails(r),
       el("section", { class: "block" }, rerunPanel(h, again)));
     update();
