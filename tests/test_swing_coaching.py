@@ -1,5 +1,6 @@
 """Result assembly, rule findings and the Claude report call (against a fake client - no API spend)."""
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import anthropic
@@ -11,7 +12,10 @@ from pitchlab.swing import coaching
 from pitchlab.swing.coaching import LLMUnavailable, claude_report, findings, rules_report
 from pitchlab.swing.events import calib_for_view, detect_events
 from pitchlab.swing.kinematics import kinematics
-from pitchlab.swing.pipeline import Options, _finite, assemble
+from pitchlab.swing import pipeline
+from pitchlab.swing.pipeline import (Options, _finite, assemble, recompute_with_events, swing_check,
+                                     swing_failure_message, write_json)
+from pitchlab.swing.reference import fps_bucket
 from pitchlab.swing.preprocess import prepare
 from swing_synthetic import driveline_track
 
@@ -99,9 +103,9 @@ def test_findings_only_from_trusted_metrics(result):
 
 def test_rules_fire_on_extreme_percentiles():
     metrics = [{"key": "hip_shoulder_sep_fp", "value": 5.0, "unit": "deg", "decimals": 0, "percentile": 5.0,
-                "rating": "medium", "bat_speed_correlation": 0.22},
+                "rating": "medium", "bat_speed_correlation": -0.08},
                {"key": "max_hip_shoulder_sep", "value": 20.0, "unit": "deg", "decimals": 0, "percentile": 4.0,
-                "rating": "high", "bat_speed_correlation": 0.25},
+                "rating": "high", "bat_speed_correlation": 0.22},
                {"key": "max_trunk_lateral", "value": 40.0, "unit": "deg", "decimals": 0, "percentile": 95.0,
                 "rating": "high", "bat_speed_correlation": 0.3},
                {"key": "max_torso_rot_velo", "value": 1500.0, "unit": "deg/s", "decimals": 0, "percentile": 99.0,
@@ -110,12 +114,121 @@ def test_rules_fire_on_extreme_percentiles():
                 "rating": "low", "bat_speed_correlation": None}]
     fs = findings(metrics)
     titles = [f["title"] for f in fs]
-    assert "Hips and shoulders turning together" in titles
-    assert "Limited peak hip-shoulder separation" not in titles          # suppressed duplicate
+    assert "Limited peak hip-shoulder separation" in titles
+    assert "Hips and shoulders turning together" not in titles           # suppressed duplicate
     assert "Good side bend" in titles
     assert all(f["metric"] not in ("max_torso_rot_velo", "pelvis_torso_timing") for f in fs)   # low confidence never fires
-    sep = next(f for f in fs if f["metric"] == "hip_shoulder_sep_fp")
-    assert "5 deg" in sep["detail"] and "5th percentile" in sep["detail"] and "r = +0.22 with bat speed" in sep["detail"]
+    sep = next(f for f in fs if f["metric"] == "max_hip_shoulder_sep")
+    assert "20 deg" in sep["detail"] and "4th percentile" in sep["detail"] and "r = +0.22 with bat speed" in sep["detail"]
+
+
+def one(key, value, pct, corr=None):
+    return findings([{"key": key, "value": value, "unit": "deg", "decimals": 0, "percentile": pct, "rating": "high",
+                      "bat_speed_correlation": corr}])
+
+
+def test_findings_say_what_the_sign_means():
+    # separation at foot plant does not go with bat speed in the Driveline sample: a note that claims nothing
+    behind = one("hip_shoulder_sep_fp", -3.0, 5.0, -0.08)[0]
+    assert behind["kind"] == "note" and "3 deg behind the shoulders" in behind["detail"]
+    assert "swung faster" not in behind["detail"] and "-3" not in behind["detail"]
+    # still closed shoulders are not "opening early", whatever their percentile
+    closed = one("torso_rotation_fp", -14.0, 90.0)
+    assert [f["kind"] for f in closed] == ["note"] and "still 14 deg closed" in closed[0]["detail"]
+    opened = one("torso_rotation_fp", 9.0, 95.0)
+    assert [f["title"] for f in opened] == ["Shoulders opening early"] and "turned 9 deg toward" in opened[0]["detail"]
+    assert "lands 12 deg away from the plate" in one("stride_angle", -12.0, 3.0)[0]["detail"]
+    assert one("stride_angle", -1.0, 95.0) == []             # the most closed of the group, yet not closed
+    assert "bends a further 6 deg" in one("lead_knee_extension", -6.0, 10.0)[0]["detail"]
+
+
+def test_series_and_timeline(result):
+    r, _ = result
+    assert len(r["timeline_ms"]) == r["video"]["samples"]
+    assert r["timeline_ms"][r["events"]["contact"]["sample"]] == 0
+    assert len(r["series"]["hands_measured"]) == len(r["series"]["t_ms"])
+    assert all(isinstance(x, bool) for x in r["series"]["hands_measured"])
+
+
+def test_comparison_uses_the_clip_frame_rate_and_view(reference):
+    assert [fps_bucket(f) for f in (240, 120, 60, 50, 30, 24)] == ["240", "120", "60", "60", "30", "30"]
+    d = {f: reference.condition(f)["distributions"]["max_lead_arm_speed"] for f in (30, 240)}
+    v = d[30]["percentiles"]["50"]                           # an average hitter filmed at 30 fps ...
+    assert reference.percentile("max_lead_arm_speed", v, 30.0) == pytest.approx(50, abs=1.5)
+    assert reference.percentile("max_lead_arm_speed", v, 240.0) < 40           # ... looked slow against 240 fps
+    q = d[240]["quantiles"]
+    assert reference.percentile("max_lead_arm_speed", q[0] - 1) == 0
+    assert reference.percentile("max_lead_arm_speed", q[-1] + 1) == 100
+    order = {"low": 0, "medium": 1, "high": 2}
+    fp = [k for k in reference.condition(240)["ratings"] if k.endswith("_fp")]
+    assert sum(order[reference.rating(k, 240, "behind")] for k in fp) <= sum(order[reference.rating(k, 240)] for k in fp)
+
+
+def test_implausible_values_are_withheld(prepared, reference):
+    prep, ev, _ = prepared
+    assert reference.implausible("pelvis_rotation_contact", -99.0, 240.0)
+    assert not reference.implausible("pelvis_rotation_contact", 60.0, 240.0)
+    motion = replace(prep.motion, pos=prep.motion.pos.copy())
+    hips = [6, 9]
+    motion.pos[ev.contact, hips] = motion.pos[ev.contact, hips[::-1]]          # hips exchanged on the contact frame
+    r = assemble(replace(prep, motion=motion), ev, reference, Options().validate(), VIDEO)
+    m = next(m for m in r["metrics"] if m["key"] == "pelvis_rotation_contact")
+    assert m["value"] is None and "tracking must have failed" in m["unavailable"]
+
+
+def test_clip_ending_before_contact_hides_contact_metrics(prepared, reference):
+    prep, ev, _ = prepared
+    r = assemble(prep, replace(ev, contact_in_clip=False), reference, Options().validate(), VIDEO)
+    by_key = {m["key"]: m for m in r["metrics"]}
+    for k in ("lead_knee_extension", "pelvis_rotation_contact", "fp_to_contact_time"):
+        assert by_key[k]["value"] is None and by_key[k]["unavailable"] == "The clip ends at or before contact."
+    assert all(f["metric"] != "lead_knee_extension" for f in r["findings"])
+
+
+def test_slow_motion_without_the_capture_rate_is_refused(prepared, reference):
+    prep, ev, tr = prepared
+    ok = swing_check(prep, kinematics(prep.motion), ev, reference)
+    assert ok["ratio"] > 0.7 and not ok["fail"] and not ok["warn"]
+    track = driveline_track(tr, "side")
+    track.t = np.arange(len(track.t)) / 30.0
+    slow = prepare(track, "auto", "square", None, reference.calibration)
+    kin = kinematics(slow.motion)
+    slow_ev = detect_events(slow.motion.t, kin, calib_for_view(reference.calibration, slow.camera_view))
+    chk = swing_check(slow, kin, slow_ev, reference)
+    assert chk["fail"] and "Capture frame rate" in swing_failure_message(chk)
+    # hands not seen: the hips give it away, and real speed with blurred hands is not refused
+    unseen = {"hands_valid": np.zeros(len(slow.motion.t), dtype=bool)}
+    by_hips = swing_check(slow, kin | unseen, slow_ev, reference)
+    assert by_hips["signal"] == "hips" and by_hips["fail"]
+    real = swing_check(prep, kinematics(prep.motion) | {"hands_valid": np.zeros(len(prep.motion.t), dtype=bool)}, ev, reference)
+    assert real["signal"] == "hips" and not real["warn"]
+
+
+def test_recompute_keeps_notes_and_manual_events(trials, reference, tmp_path, monkeypatch):
+    tr = _swing(trials)
+    track = driveline_track(tr, "side", fps=120.0)
+    keep = track.t >= tr.events_s["contact"] - 0.42                 # starts after the leg lift: warnings
+    for name in ("t", "frame_index", "image", "world", "visibility", "detected"):
+        setattr(track, name, getattr(track, name)[keep])
+    prep = prepare(track, "auto", "square", None, reference.calibration)
+    ev = detect_events(prep.motion.t, kinematics(prep.motion), calib_for_view(reference.calibration, "side"))
+    before = assemble(prep, ev, reference, Options().validate(), VIDEO | {"decoded_path": "clip.mp4"})
+    write_json(tmp_path / "result.json", before)
+    track.save(tmp_path / "pose.npz")
+    monkeypatch.setattr(pipeline, "render_keyframes", lambda *a, **k: {})
+    monkeypatch.setattr(pipeline, "get_reference", lambda: reference)
+    ct = before["events"]["contact"]["sample"]
+    r = recompute_with_events(tmp_path, Options().validate(), tmp_path / "clip.mp4", {"contact": ct + 1})
+    assert r["events"]["contact"]["sample"] == ct + 1 and r["events"]["contact"]["source"] == "manual"
+    late = [w for w in before["quality"]["warnings"] if "within 0.4 s of the clip start" in w]
+    assert late and late[0] in r["quality"]["warnings"]
+    # a second edit leaves the first one alone
+    fp = r["events"]["fp"]["sample"] - 2
+    r = recompute_with_events(tmp_path, Options().validate(), tmp_path / "clip.mp4", {"fp": fp})
+    assert (r["events"]["contact"]["sample"], r["events"]["fp"]["sample"]) == (ct + 1, fp)
+    assert r["events"]["contact"]["source"] == r["events"]["fp"]["source"] == "manual"
+    with pytest.raises(ValueError):
+        recompute_with_events(tmp_path, Options().validate(), tmp_path / "clip.mp4", {"fp": ct + 2})
 
 
 class FakeClient:

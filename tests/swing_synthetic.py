@@ -48,9 +48,18 @@ def camera_basis(view: str, bats: str, centre: np.ndarray) -> tuple[np.ndarray, 
     return np.stack([x_cam, y_cam, z_cam]), pos
 
 
+def turned(basis: tuple[np.ndarray, np.ndarray], yaw_deg: float, bats: str, centre: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The camera carried `yaw_deg` around the hitter, from the open side toward behind the catcher."""
+    R, pos = basis
+    a = np.radians(-yaw_deg if bats == "R" else yaw_deg)
+    turn = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    c = np.array([centre[0], centre[1], 0.0])
+    return R @ turn.T, turn @ (pos - c) + c
+
+
 def driveline_track(trial, view: str = "side", fps: float = 240.0, width: int = 1280, height: int = 720,
-                    focal: float = 1100.0) -> PoseTrack:
-    """Render a Driveline swing as a MediaPipe-style PoseTrack seen by a static camera."""
+                    focal: float = 1100.0, yaw_deg: float = 0.0) -> PoseTrack:
+    """Render a Driveline swing as a MediaPipe-style PoseTrack seen by a static camera, `yaw_deg` off square."""
     t = np.arange(trial.t[0], trial.t[-1], 1.0 / fps)
     canon = resample(trial.pos, trial.t, t)
     raw = mirror_y(canon) if trial.bats == "L" else canon          # back to true lab coordinates
@@ -73,12 +82,31 @@ def driveline_track(trial, view: str = "side", fps: float = 240.0, width: int = 
         lm[:, MP[f"{side}_foot"]] = ankle + 0.15 * toward_plate - 0.06 * up
 
     mid_hip = (lm[:, MP["l_hip"]] + lm[:, MP["r_hip"]]) / 2
-    R, cam = camera_basis(view, trial.bats, np.mean(mid_hip, axis=0))
+    centre = np.mean(mid_hip, axis=0)
+    R, cam = turned(camera_basis(view, trial.bats, centre), yaw_deg, trial.bats, centre)
     world = (lm - mid_hip[:, None, :]) @ R.T
     pc = (lm - cam) @ R.T
     image = np.stack([focal * pc[..., 0] / pc[..., 2] + width / 2, focal * pc[..., 1] / pc[..., 2] + height / 2], axis=-1)
     return PoseTrack(t=t, frame_index=np.arange(T), image=image, visibility=np.full((T, N_LANDMARKS), 0.99),
                      world=world, detected=np.ones(T, dtype=bool), width=width, height=height)
+
+
+def add_noise(track: PoseTrack, rng: np.random.Generator, scale: float = 1.0) -> PoseTrack:
+    """Pose-model jitter on every landmark, in place: 2 cm (scale 1) in the image and in 3D."""
+    leg = np.median(np.linalg.norm(track.image[:, 24] - track.image[:, 28], axis=1))
+    track.image += rng.normal(0, 0.02 * leg * scale, track.image.shape)
+    track.world += rng.normal(0, 0.02 * scale, track.world.shape)
+    return track
+
+
+def blur_hands(track: PoseTrack, start_s: float, end_s: float, rng: np.random.Generator) -> PoseTrack:
+    """Hands and elbows lost between two times, in place: low confidence and positions far off."""
+    f = np.flatnonzero((track.t >= start_s) & (track.t <= end_s))
+    hands = np.arange(13, 23)
+    track.visibility[np.ix_(f, hands)] = 0.2
+    track.image[np.ix_(f, hands)] += rng.normal(0, 60, (len(f), len(hands), 2))
+    track.world[np.ix_(f, hands)] += rng.normal(0, 0.2, (len(f), len(hands), 3))
+    return track
 
 
 def canonical_index(name: str) -> int:

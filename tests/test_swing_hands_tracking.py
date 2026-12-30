@@ -6,7 +6,7 @@ import pytest
 from pitchlab.swing.events import Events
 from pitchlab.swing.kinematics import TRACK_KEYS, Motion, kinematics
 from pitchlab.swing.metrics import compute_metrics
-from pitchlab.swing.preprocess import detect_batting_side, repair_swaps
+from pitchlab.swing.preprocess import detect_batting_side, repair_swaps, swing_time, trusted_hand_frames
 from pitchlab.swing.skeleton import MP
 from swing_synthetic import skeleton
 
@@ -32,7 +32,7 @@ def test_whole_arm_swap_for_one_frame_is_repaired():
     image[10, [LE, RE]] = image[10, [RE, LE]]
     image[10, [LW, RW]] = image[10, [RW, LW]]
     counts = repair_swaps(image, world, vis)
-    assert counts["arms"] == 1
+    assert counts["arms"].sum() == 1 and counts["arms"][10]
     assert image[10, LE, 0] == pytest.approx(650 + 60)       # lead elbow back on the lead side
 
 
@@ -41,7 +41,7 @@ def test_hands_together_on_the_bat_are_not_a_swap():
     image, world, vis = arms_track()
     image[8:12, [LW, RW]] = image[8:12, [RW, LW]]
     counts = repair_swaps(image, world, vis)
-    assert counts["arms"] == 0
+    assert not counts["arms"].any()
 
 
 def body_turning(direction: float, n=240, fps=240.0):
@@ -80,6 +80,30 @@ def test_striding_foot_decides_when_the_turn_is_unclear():
     assert (side, confident) == ("R", True) and abs(turn) < 1
     image[:, MP["l_ankle"], 0] = 400                                          # neither foot moves: no confidence
     assert detect_batting_side(world, image, t, fps, peak_t=1.0)[1] is False
+
+
+def test_dim_light_lowers_the_threshold_but_guesses_stay_untrusted():
+    n = 60
+    conf = np.full(n, 0.55)                                  # dim: never reaches 0.6 ...
+    conf[20:30] = 0.35                                       # ... and blurred through the swing
+    conf[25] = 0.95                                          # a lone confident frame inside the blur
+    swapped = np.zeros(n, dtype=bool)
+    swapped[40] = True                                       # the whole body was mirrored here
+    ok, threshold = trusted_hand_frames(conf, np.ones(n, bool), swapped, np.ones(n, bool), np.ones(n, bool))
+    assert threshold == 0.5
+    assert not ok[20:30].any() and not ok[40]
+    assert ok[:20].all() and ok[30:40].all() and ok[41:].all()
+
+
+def test_jitter_and_depth_motion_do_not_hide_the_swing():
+    """From behind at 240 fps: the hands move along the line of sight, so the image shows only jitter."""
+    fps, n = 240.0, 480
+    t = np.arange(n) / fps
+    rng = np.random.default_rng(3)
+    image = rng.normal(0, 4.0, (n, 33, 2))
+    world = rng.normal(0, 0.01, (n, 33, 3))
+    world[:, [LW, RW], 2] += 0.9 / (1 + np.exp(-(t - 1.2) / 0.02))[:, None]
+    assert swing_time(image, world, t, fps) == pytest.approx(1.2, abs=0.03)
 
 
 def test_bridged_hands_hide_hand_metrics():

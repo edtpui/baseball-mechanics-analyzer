@@ -34,6 +34,20 @@ requests; the system sans and monospace stand in. The styles are `pitchlab/stati
 spacing), `base.css` (resets and accessibility defaults) and `app.css` (the screens); `app.css` opens with the
 Hallmark stamp, and `.hallmark/log.json` records the redesign.
 
+**First visit:** a one-minute tour explains the three tools, how to film and what to fill in; the first finished result
+opens a second one on how to read it. Each shows once per browser (localStorage `bma-tour-intro`, `bma-tour-results`); the
+header's **Tour** button replays the one for the page you are on.
+
+**Recommended drills:** pitching and swing results end with drills for every number outside the middle half of the lab
+group on the side that is usually a fault. Each gets three, then a drill that already appeared further up is removed and named
+instead. Numbers rated low are included after the reliable ones, under a "Low confidence" warning. When an area rests on an
+event that was estimated, or on foot plant below 100 fps, it says to check that event first. The 290 drills in
+`pitchlab/drill_library.json` all come from Driveline Baseball or Tread Athletics, reworded, with a link to where each is taught
+and whether the source names that purpose (`stated`) or it was inferred. For the few numbers with under three drills, the
+rest are borrowed from the closest related fault and say so. The matching is in `pitchlab/drills.py`; it runs when a result
+is opened, so older analyses have it too. Neither organisation is affiliated with this project, and nothing here measures
+whether a drill changes a metric.
+
 ## Run it
 
 ```powershell
@@ -82,16 +96,30 @@ Linux image. To stop sharing: `tailscale serve --https=8444 off`.
 
 1. **Pose:** MediaPipe Pose Landmarker (full / heavy / lite) gives 2D image landmarks and pelvis-centred 3D
    landmarks for every frame.
-2. **Clean-up:** left/right swaps (common side-on) are repaired, short gaps interpolated, the throwing arm
-   identified by wrist speed, and joints low-pass filtered (12 Hz body, 18 Hz arms). Throwing-arm frames
-   whose positions are guesses are dropped and bridged: low landmark confidence (blur; the bar drops from
-   0.7 to 0.5 when the arm rarely reaches 0.7, as in dim light), frames where MediaPipe mirrored the whole
-   body (the legs had to be swapped back), and single confident frames inside a blurred stretch.
+2. **Tracking repair** (`tracking.py`, `motion_prior.py`), because at 30-60 fps the pose model loses the fastest limbs or
+   puts them on another limb with high confidence:
+   - *Extra passes.* If limbs are missing, collapsed or jumping around the delivery, the heavy pose model is run twice
+     more over that stretch, on a brightened crop around the pitcher, forwards and backwards. The passes fail on
+     different frames.
+   - *Motion prior.* A statistical model of the whole body's movement (mean motion plus 40 principal components, learned
+     from the Driveline pitches) is fitted to everything that was tracked. It finds the pitch in the clip, the throwing
+     hand and the camera angle, picks the pass and left/right labelling that is a body making this motion, and drops
+     positions no pitching body could be in, whatever confidence the pose model gave them.
+   - *Reconstruction.* What is still missing is filled with the motion the prior expects, corrected by how this pitcher
+     differs from it in the frames next to the gap. Positions that were seen are not replaced by the prior.
+     Reconstructed limbs are **dashed** in the overlay and in the charts. Throwing-arm metrics are not reported from
+     them, and body metrics that rest mostly on them are rated low.
+   - The prior plays at the pitcher's own tempo (0.55 to 1.25 of the lab athletes'), and an arm that is clearly seen and
+     moves smoothly is kept however unusual its slot. An extra pass that locked on to a bystander is ignored.
+   - Clips the prior does not recognise fall back to swap repair and straight-line bridging of short gaps.
+
+   Joints are then low-pass filtered (12 Hz body, 18 Hz arms).
 3. **Lab frame:** the stride at foot plant sets the direction to home. A square camera keeps the image axis
-   instead; left-handers are mirrored so every formula assumes a right-hander.
-4. **Events:** release is when the throwing hand passes 0.40 leg lengths in front of the shoulder (side-on; peak wrist speed from other views), bridging frames where the arm is blurred. When the arm is
-   lost from layback until well after release (dim light at 60 fps), release is extrapolated from the
-   hand's last tracked position with Driveline's median arm path and marked *estimated*. Peak knee
+   instead; left-handers are mirrored so every formula assumes a right-hander. A camera more than 20 degrees off square
+   is analysed as angled, with a note.
+4. **Events:** when the camera is square to the arm side and sees the arm, release is when the throwing hand passes 0.40 leg lengths in front of the shoulder interpolated between frames. From any other angle, or
+   when the arm is blurred, release is timed by the motion prior from the whole body, and marked *estimated* if the arm was
+   not seen. Peak knee
    height is the highest knee point before that. Foot plant is the first frame after peak knee height at
    which the lead ankle is slow and has arrived where it sits planted at release. In side-on video the
    lead heel and toe are used too: the same test on them finds the touch-down (heel or toe, whichever
@@ -105,9 +133,10 @@ Linux image. To stop sharing: `tailscale serve --https=8444 off`.
 5. **Metrics** are geometric definitions (`pitchlab/metrics.py`), identical for video and for the
    Driveline data.
 6. **Reference** (`scripts/build_reference.py`): the same code runs on Driveline's 360 Hz joint centres
-   after simulating phone video. That means resampling to 240/120/60 fps, per-frame plus slowly drifting
-   joint noise, pelvis-centring, the app's filter, and a perspective camera at a random tripod position
-   for the image tracks. Percentiles, confidence ratings, event calibration and the models all come from
+   after simulating phone video. That means resampling to 240/120/60/30 fps, per-frame plus slowly drifting
+   joint noise, an arm blurred out for 15-120 ms around release and reconstructed by a prior that has not seen that
+   athlete, pelvis-centring, the app's filter, and a perspective camera at a random tripod position
+   for the image tracks. A clip is ranked against pitches simulated at its own frame rate. Percentiles, confidence ratings, event calibration and the models all come from
    these simulated clips.
 
 ## Accuracy (measured on the Driveline data)
@@ -117,52 +146,72 @@ marker-based value. **Reliability** is the same metric from simulated video with
 detection, compared with the clean value. Metrics with validity ≥ 0.7 are shown on Driveline's scale
 (linear mean/SD mapping). Low-confidence metrics are displayed but never drive coaching findings.
 
-| Metric | Validity r | Reliability r (240 / 120 / 60 fps) | Confidence at 240 fps |
+| Metric | Validity r | Reliability r (240 / 120 / 60 / 30 fps) | Confidence at 240 fps |
 |---|---|---|---|
-| Stride length | 0.87 | 0.96 / 0.95 / 0.95 | high |
-| Stride direction | 0.98 | 0.91 / 0.88 / 0.88 | high |
-| Lead knee flexion at foot plant | – | 0.82 / 0.80 / 0.77 | high |
-| Lead knee flexion at release | – | 0.97 / 0.97 / 0.94 | high |
-| Lead knee extension, contact to release | 0.97 | 0.87 / 0.84 / 0.82 | high |
-| Peak pelvis speed toward home | 0.66 | 0.95 / 0.93 / 0.91 | medium |
-| Pelvis rotation at foot plant | 0.81 | 0.49 / 0.38 / 0.34 | low |
-| Torso rotation at foot plant | 0.75 | 0.54 / 0.50 / 0.36 | low |
-| Hip-shoulder separation at foot plant | 0.83 | 0.83 / 0.81 / 0.65 | high |
-| Peak hip-shoulder separation | 0.82 | 0.95 / 0.93 / 0.89 | high |
-| Trunk forward tilt at foot plant | 0.83 | 0.67 / 0.65 / 0.58 | medium |
-| Trunk forward tilt at release | 0.91 | 0.98 / 0.97 / 0.94 | high |
-| Trunk side tilt at release | 0.81 | 0.92 / 0.90 / 0.80 | high |
-| Shoulder abduction at foot plant | 0.86 | 0.83 / 0.78 / 0.71 | high |
-| Shoulder horizontal abduction at foot plant | 0.91 | 0.84 / 0.81 / 0.69 | high |
-| Shoulder external rotation at foot plant | 0.80 | 0.52 / 0.46 / 0.29 | low |
-| Elbow flexion at foot plant | 0.96 | 0.82 / 0.79 / 0.68 | high |
-| Max shoulder external rotation (layback) | 0.82 | 0.90 / 0.85 / 0.80 | high |
-| Elbow flexion at max layback | 0.99 | 0.77 / 0.67 / 0.55 | medium |
-| Arm slot | 0.92 | 0.98 / 0.96 / 0.93 | high |
-| Peak pelvis rotation speed | 0.93 | 0.84 / 0.72 / 0.68 | high |
-| Peak torso rotation speed | 0.52 | 0.91 / 0.83 / 0.81 | low |
-| Peak elbow extension speed | 0.94 | 0.55 / 0.42 / 0.54 | low |
-| Peak shoulder internal rotation speed | 0.58 | 0.40 / 0.17 / 0.31 | low |
-| Pelvis-to-torso peak timing | 0.31 | 0.68 / 0.61 / 0.48 | low |
-| Foot plant to release | – | 0.33 / 0.31 / 0.26 | low |
+| Stride length | 0.87 | 0.96 / 0.96 / 0.94 / 0.94 | high |
+| Stride direction | 0.98 | 0.89 / 0.92 / 0.87 / 0.84 | high |
+| Lead knee flexion at foot plant | – | 0.82 / 0.84 / 0.74 / 0.72 | high |
+| Lead knee flexion at release | – | 0.98 / 0.96 / 0.94 / 0.91 | high |
+| Lead knee extension, contact to release | 0.97 | 0.87 / 0.87 / 0.79 / 0.73 | high |
+| Peak pelvis speed toward home | 0.66 | 0.95 / 0.92 / 0.90 / 0.89 | medium |
+| Pelvis rotation at foot plant | 0.81 | 0.48 / 0.47 / 0.37 / 0.25 | low |
+| Torso rotation at foot plant | 0.75 | 0.54 / 0.49 / 0.38 / 0.27 | low |
+| Hip-shoulder separation at foot plant | 0.83 | 0.81 / 0.79 / 0.73 / 0.54 | high |
+| Peak hip-shoulder separation | 0.82 | 0.95 / 0.92 / 0.90 / 0.83 | high |
+| Trunk forward tilt at foot plant | 0.83 | 0.66 / 0.68 / 0.60 / 0.40 | medium |
+| Trunk forward tilt at release | 0.91 | 0.97 / 0.95 / 0.91 / 0.84 | high |
+| Trunk side tilt at release | 0.81 | 0.92 / 0.88 / 0.80 / 0.71 | high |
+| Shoulder abduction at foot plant | 0.86 | 0.84 / 0.78 / 0.71 / 0.68 | high |
+| Shoulder horizontal abduction at foot plant | 0.91 | 0.84 / 0.80 / 0.71 / 0.60 | high |
+| Shoulder external rotation at foot plant | 0.80 | 0.53 / 0.48 / 0.36 / 0.32 | low |
+| Elbow flexion at foot plant | 0.96 | 0.80 / 0.83 / 0.73 / 0.63 | medium |
+| Max shoulder external rotation (layback) | 0.82 | 0.89 / 0.80 / 0.80 / 0.49 | high |
+| Elbow flexion at max layback | 0.99 | 0.72 / 0.64 / 0.50 / 0.35 | medium |
+| Arm slot | 0.92 | 0.97 / 0.97 / 0.93 / 0.75 | high |
+| Peak pelvis rotation speed | 0.93 | 0.81 / 0.73 / 0.69 / 0.61 | high |
+| Peak torso rotation speed | 0.52 | 0.91 / 0.85 / 0.81 / 0.72 | low |
+| Peak elbow extension speed | 0.94 | 0.56 / 0.36 / 0.41 / 0.22 | low |
+| Peak shoulder internal rotation speed | 0.58 | 0.43 / 0.14 / 0.08 / -0.09 | low |
+| Pelvis-to-torso peak timing | 0.31 | 0.66 / 0.55 / 0.52 / 0.46 | low |
+| Foot plant to release | – | 0.30 / 0.37 / 0.22 / 0.15 | low |
 
-Event timing on simulated video, median / 90th-percentile absolute error, with the throwing arm blurred out of tracking around release in 10% / 35% / 70% of clips at 240 / 120 / 60 fps: 240 fps: release 2.8 / 8 ms, foot plant 11 / 40 ms, max layback 2.8 / 8 ms, peak knee height 7 / 22 ms; 60 fps: release 5.6 / 17 ms, foot plant 19 / 72 ms, max layback 5.6 / 17 ms, peak knee height 14 / 31 ms.
+Event timing on simulated side-on video, median / 90th-percentile absolute error (the throwing arm blurred out of tracking around
+release in 10% / 35% / 70% / 90% of clips at 240 / 120 / 60 / 30 fps):
 
-When the arm is lost from shortly before release until well after it (a separate simulation at 60 fps, arm
-untracked until 6 frames after release), the estimated release is within 2 frames of the true one in 97% /
-94% / 90% of pitches if tracking ended 1 / 2 / 3 frames before release, and in 40% if it ended 4 frames
-before (then it lands about 2 frames early).
+| Event | 240 fps | 120 fps | 60 fps | 30 fps |
+|---|---|---|---|---|
+| Release | 2.8 / 8 ms | 2.8 / 11 ms | 5.6 / 17 ms | 8.4 / 19 ms |
+| Max layback | 2.8 / 8 ms | 5.5 / 14 ms | 5.6 / 17 ms | 11.1 / 22 ms |
+| Foot plant | 11.1 / 39 ms | 13.9 / 42 ms | 19.4 / 58 ms | 30.6 / 81 ms |
+| Peak knee height | 7.0 / 21 ms | 8.4 / 25 ms | 11.1 / 28 ms | 13.9 / 36 ms |
+
+Badly degraded 60 fps clips, before and after the tracking repair (81 pitches through a virtual camera; from 35 ms before release
+to 120 ms after it the throwing hand was unusable, put on the glove with high confidence, or the whole pitcher was lost; the
+priors had not seen the athletes):
+
+| | Before | After |
+|---|---|---|
+| Throwing-wrist error in the overlay (leg lengths, median) | 0.57 | 0.08 |
+| Release, median / 90th percentile | 33 / 75 ms | 6 / 17 ms |
+| Max layback, median / 90th percentile | 25 / 47 ms | 6 / 19 ms |
+| Stride length, r with the clean clip | 0.42 | 0.98 |
+| Hip-shoulder separation at foot plant, r | 0.55 | 0.86 |
+
+With 2.5 s of standing before such a delivery and the hand set to auto (59 pitches), release landed within 50 ms in 37% of clips
+before and 100% after; the throwing hand was right in 69% and 100%. From cameras that are not square to the arm side, release
+timing went from 11-54 ms off (median, by angle; 3-11 ms from straight behind) to 4-8 ms.
 
 Models (5-fold cross-validation grouped by athlete, scored on simulated 240 fps clips):
 
 | Target | Inputs | MAE | R² | Guessing the mean | Height + weight only |
 |---|---|---|---|---|---|
-| Pitch velocity | video metrics | 3.2 mph | 0.245 (hidden in app) | 3.8 mph | – |
-| Pitch velocity | video metrics + height/weight | 3.0 mph | 0.34 | 3.8 mph | 3.7 mph |
-| Elbow varus torque | video metrics | 15.4 N·m | -0.04 (hidden in app) | 15.6 N·m | – |
-| Elbow varus torque | video metrics + height/weight | 10.7 N·m | 0.47 | 15.6 N·m | 11.8 N·m |
+| Pitch velocity | video metrics | 3.3 mph | 0.20 (hidden in app) | 3.8 mph | – |
+| Pitch velocity | video metrics + height/weight | 3.1 mph | 0.32 | 3.8 mph | 3.7 mph |
+| Elbow varus torque | video metrics | 15.6 N·m | -0.06 (hidden in app) | 15.6 N·m | – |
+| Elbow varus torque | video metrics + height/weight | 10.7 N·m | 0.46 | 15.6 N·m | 11.8 N·m |
 
-Predictions with cross-validated R² below 0.25 are not shown as numbers.
+Predictions with cross-validated R² below 0.25 are not shown as numbers, nor any prediction below 45 fps. Values outside
+anything the reference pitchers produce are withheld as tracking failures.
 
 ## Limitations
 
@@ -174,10 +223,12 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
 - Foot plant from the heel/toe touch-down is checked on real clips only (two so far, both within a frame of
   the foot going flat): the Driveline data has no foot markers, so the simulation cannot measure it. The
   19 ms from contact to full weight is Driveline's median; half of its pitchers take 14-28 ms.
-- Night or indoor clips at 60 fps: MediaPipe can lose the throwing arm from layback until well after
-  release and mirror the whole body for a few frames. The app drops those frames and estimates release
-  from the arm's last tracked position (marked *estimated*), but filming in daylight or at 120-240 fps
-  measures it instead.
+- Reconstructed positions are what pitchers typically do between the frames that were seen, not a measurement of this
+  pitcher. On the one real clip checked by hand (night, 60 fps), the reconstructed wrist was typically about 0.11 leg
+  lengths from the visible hand (median over 15 frames), and up to 0.47 in the single fastest frame. Filming at
+  120-240 fps in daylight measures it instead.
+- The prior covers 0.40 s before release to 0.16 s after it. Beyond that the overlay follows the best pose pass.
+- A slow-motion clip with normal-speed parts (a ramp) must be trimmed to the slowed part before entering a capture rate.
 - Elbow torque is a model estimate driven mostly by body size, not a measurement. It is not a medical or
   injury-risk assessment.
 - One pitcher in frame works best. With several people, the largest person in the first detection is
@@ -190,12 +241,12 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
 - **Just behind the pitcher (recommended, PitchLab's set-up):** tripod 3-6 ft behind the rubber and 1-2 ft
   to the throwing-arm side, about chest high, upright (portrait) or landscape, aimed at the catcher so
   **home plate is in the picture**. The ball is large and sharp as it leaves the hand, which is where the
-  spin is read, and the release is always seen.
+  spin is read, and the release is usually seen.
 - **Keep filming until the ball is in the glove.** From behind, the ball flies straight away from the lens
-  and is too small to size over its far half; the catch (just behind the plate) fixes the far end of the
-  flight, the release the near end.
-- **Beside the release** (tripod 5-8 ft to the arm side, level with the rubber, aimed down the line) also
-  works, with wider velocity uncertainty.
+  and is too small to size over its far half; the catch fixes the far end of the
+  flight, the release the near end. Measure how far behind the back tip of the plate the glove or net is and enter it
+  (*Behind the plate*); without it 2 +- 2 ft is assumed. Choose *No catcher* if nothing stops the ball at the plate.
+- **Beside the release** (tripod 5-8 ft to the arm side, level with the rubber, aimed down the line) also works about as well.
 - **Measure where the camera stands** with a tape: lens height above the ground, how far ahead of the front
   edge of the rubber along the line to home (negative behind it), and how far to the side of the
   mound-plate line. From up close the rubber is usually out of the picture and the plate is a thin sliver
@@ -206,25 +257,29 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
 - Home plate (and, behind the plate, the rubber) must be visible in at least one frame. No zoom, panning
   or tripod movement during the clip.
 - **240 fps** and **1080p**. Seam spin needs 240 fps and the ball at least ~14 px across; at 120 fps you get
-  velocity and movement, and the spin axis and active spin from the movement only. At 720p from the
-  release the plate is only ~25 px wide, so the camera rests on the tape (see Limitations).
+  velocity and movement, and the spin axis and active spin from the movement only. At 720p the plate is only ~25 px wide; its outline is still
+  matched, with a focal-length error of about 1% instead of 0.6%. A 60 fps clip is accepted: on synthetic clips the ball was
+  found in 18 of 18, without seam spin.
 - Daylight and a fast shutter: the ball has to stand out from what is behind it.
 - One pitch per clip; at most 10 s at 240 fps (trim on upload otherwise).
 
 ### Using it
 
 1. **Pitch tracking -> New pitch**: upload the clip with the pitching distance (60 ft 6 in, 54, 50 or 46),
-   throwing hand and, optionally, zone height, pitcher height and altitude.
+   throwing hand, what is behind the plate (a catcher, a glove or net at a measured distance, or nothing) and, optionally,
+   zone height, pitcher height and altitude.
 2. **Mark the field**: click the five corners of home plate (any order) on the people-removed background
    or on any frame, zoomed in, and enter the taped camera position (height, ahead of the rubber, to the
    side). Filmed from behind the plate, click the two front corners of the rubber instead (the tape is then
    optional). *Check marks* solves the camera and draws the plate, rubber and strike zone over the picture;
    check that the reported camera position matches the tape. Marks from an earlier clip filmed from the
-   same tripod position can be copied instead.
+   same tripod position can be copied instead. Any change to the marks, tape, distance, mound or catcher has to be checked
+   again before *Analyze pitch* is available; the values on this page are the ones the analysis uses.
 3. **Analyze pitch** (20-60 s): tracer video, numbers with one-SD uncertainties, strike-zone plot, and the
    seam fit (each ball crop with the fitted seam drawn on its stitches) for checking the spin by eye.
 4. If the release is marked *not seen*, step the tracer to the frame where the ball leaves the hand and use
-   **Set release here**: that turns the measurement into time of flight over a known distance.
+   **Set release here**: that turns the measurement into time of flight over a known distance. A frame that
+   cannot be the release is refused and the result is kept.
 
 ### How it works (`pitchlab/flight/`)
 
@@ -232,23 +287,28 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
    is tried) and, when given, the taped camera position as a prior (height +-1.5 in, ground position +-3 in),
    then refined coarse-to-fine until the rendered outlines of the plate (and rubber) line up with the
    picture - hundreds of edge pixels instead of a few clicks, which matters because a 1 px error on a
-   far object 40 px wide is a 2.5% error in every speed. Outlines under 32 px are not refined, and a fit
+   far object 40 px wide is a 2.5% error in every speed. The outline model is the exact
+   area of the thin plate, blurred by the picture's own sharpness. Outlines under 20 px are not refined, and a fit
    whose marks miss by more than 3 px RMS is refused.
 2. **Ball** (`detect.py`, `blob.py`, `track.py`, `measure.py`): blobs that differ from the static background
    inside the projected pitching corridor; chains of them that move smoothly; the chain that fits as a pitch
    (30-110 mph toward the plate, from the mound, through the zone area; anything motionless is rejected).
    Every frame is then re-measured where the fit predicts the ball: centre and size from half-level
-   crossings of its outer edge on 48 radial lines and a circle fit (shading-, seam- and blur-tolerant).
+   crossings of its outer edge on 48 radial lines and a circle fit (shading-, seam- and blur-tolerant); balls under about
+   11 px are centred with a shaded disc of the expected size. Brightness changes are corrected by the median of per-pixel
+   ratios, which a moving pitcher does not disturb, and two pieces of a flight separated by the pitcher's body are joined.
+   A result that is not a possible pitch is refused, never shown.
 3. **Flight** (`trajectory.py`): the nine-parameter constant-acceleration model (PITCHf/x) fitted through
    the calibrated camera. One camera cannot tell a pitch from a scaled copy of it about the lens, so the
    scale comes from the release distance (pitching distance minus extension) when the ball is seen leaving
-   the hand, from the ball's apparent size (with a shared systematic factor, 5% prior), and from drag.
+   the hand, from the ball's apparent size (with a shared systematic factor, prior 0.97 +- 5%), and from drag.
    Filmed from behind the release, the far end is anchored the same way at the catch: when the track stops
-   inside the picture, before the video does, within 5 ft of the glove by the unanchored fit, its last point
-   is taken as just short of the glove, 0.5 +- 1 ft behind the plate's back tip.
+   inside the picture, before the video does, within 7 ft of the glove by the unanchored fit, its last point
+   is taken as just short of the glove: at the measured distance +- 0.5 ft, or 2 +- 2 ft behind the plate's back tip.
    Movement is TrackMan-style: release to the front of the plate, relative to a spinless pitch. Tilt and an
    active-spin estimate come from the Magnus acceleration (Nathan's 2008 lift model, about +-20%).
-   Uncertainties combine the fit covariance with refits for 32 calibration samples.
+   Uncertainties combine the fit covariance with refits for 32 calibration samples and the uncertainty of the release time
+   (the ball is first measured about 10 ms plus half a frame after it leaves the hand) or of an assumed extension.
 4. **Spin** (`spin.py`): each large, sharp ball image becomes a seam map (darkness against a fitted shading
    surface, plus redness); 6000 orientations of a 3D seam curve are scored against it; frame-to-frame
    relative rotations (with the seam's 180-degree symmetries) vote for an angular velocity, refined jointly
@@ -257,24 +317,28 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
 ### Accuracy (synthetic clips only)
 
 There is no real footage with radar or tracking-unit truth in this repository, so every number below comes
-from synthetic 240 fps clips (`tests/flight_synth.py`: drag-and-Magnus flight, a ray-traced seamed ball
-whose seam shape and stitching differ from the estimator's, a moving pitcher, sensor noise, H.264 4:2:0),
-with clicks perturbed by 1-1.5 px. They are a best case for the method, not a field validation.
+from synthetic clips (`tests/flight_synth.py`: drag-and-Magnus flight, a ray-traced seamed ball whose seam shape and
+stitching differ from the estimator's, a moving pitcher, sensor noise, H.264 4:2:0). They are a best case for the method,
+not a field validation. The final check set was 54 clips not used for tuning: 18 per camera position at 240, 120 and
+60 fps, both hands, five pitch types, 46 to 60.5 ft, random light, blur, drag, extension and catch depth (0.5-3.5 ft), with
+clicks off by 0.8 px, tape height by 1 in and tape ground position by 2 in (one SD).
 
-| Measured on synthetic clips (1080p) | Behind the pitcher (PitchLab view, plate + tape) | Beside the release (plate + tape) | Behind home plate (plate + rubber) |
+| Errors on 54 synthetic clips (1080p) | Behind the pitcher (plate + tape) | Beside the release (plate + tape) | Behind home plate (plate + rubber) |
 |---|---|---|---|
-| Focal length after calibration | bias -1.9% | bias -1.9%; all 12 click draws within 4.5% | bias -0.55% |
-| Release velocity (fastball / curveball) | -0.7 / -2.1 mph (reported +-1.5 / +-1.2) | +0.9 / -1.4 mph (reported +-3.7 / +-3.0) | +1.8 / +0.05 mph (reported +-1.6 / +-1.2) |
-| IVB / HB | within 1.1 in / 0.6 in | within 0.3 in / 0.4 in | within 0.2 in / 0.8 in |
-| Plate location | within 1.0 in | within 1.5 in | within 0.6 in |
-| Extension | within 0.65 ft | within 0.4 ft | - |
-| Seam spin rate / axis | within 0.3% / 2.4 degrees | within 0.2% / 2.5 degrees | curveball 0.2% / 1.2 degrees; fastball rated low (10.7 degrees, not shown) |
+| Focal length, RMS | 0.6% | 0.6% | 0.1% |
+| Release velocity, median / RMS | 1.2 / 1.3 mph | 0.7 / 1.1 mph | 0.7 / 1.4 mph |
+| IVB / HB, RMS | 1.4 / 0.7 in | 0.8 / 0.6 in | 1.4 / 0.5 in |
+| Plate location side / height, RMS | 0.3 / 0.9 in | 0.5 / 0.7 in | 0.3 / 1.0 in |
+| Extension, RMS | 0.7 ft | 0.7 ft | 0.5 ft |
+| Seam spin at 240 fps, worst rate / axis error shown | 0.8% / 2 degrees (4 of 6 shown) | 0.5% / 4 degrees (6 of 6) | 1.2% / 5 degrees (6 of 6) |
 
-The synthetic catcher takes the ball 1 ft behind the plate's back tip, half a foot from the fit's 0.5 ft
-assumption: that difference alone is about 1% of the speed. Velocity and spin figures from other apps
-(PitchLab included) are estimates too, so a side-by-side on real pitches shows agreement, not error.
-A camera raised well behind the pitcher (5 m back, 2.6 m up) measured +9.7 mph before the catch anchor
-existed and has not been re-measured.
+All 54 gave a result; version 0.1 gave one for 43, with a velocity RMS of 3.1 mph on those against 1.3 now. Velocity errors were
+within one stated SD in 80% of the clips and within two in all of them. By frame rate the velocity RMS was 1.7 mph at 240 fps, 1.0 at
+120 and 0.8 at 60.
+
+Velocity and spin figures from other apps (PitchLab included) are estimates too, so a side-by-side on real pitches shows
+agreement, not error. A camera raised well behind the pitcher (5 m back, 2.6 m up) is not recommended: +1.2, +0.8 and
++4.2 mph on three test clips, with extension off by up to 4 ft, and about +10 mph on one tuning clip.
 
 ### Limitations
 
@@ -283,17 +347,17 @@ existed and has not been re-measured.
   balls, and backgrounds the ball blends into.
 - Indoor facilities add LED flicker at 240 fps and other balls in flight in neighbouring tunnels; the
   tracker keeps the one chain that flies from the mound through the zone, but none of this is simulated.
-- The ball's apparent size runs a few percent small when its lower half is in shadow; without a seen
+- The ball's apparent size runs a few percent small when its lower half is in shadow; 3% is assumed, and without a seen
   release the velocity rests on that size, hence the wider uncertainty.
 - Seam spin needs 240 fps (unambiguous below a quarter turn per frame: 3600 rpm at 240 fps) and a close,
   sharp ball; logos and dirt on the ball are not modelled.
-- From behind the pitcher, the speed leans on where the glove takes the ball (0.5 +- 1 ft behind the plate,
-  about 0.8 mph per half foot). A pitch that gets past the catcher and is lost within 5 ft of the plate,
-  or a catcher set well forward or back, shifts it; the result says when the catch was used.
-- From the release, the camera's scale rests on the taped position and a small, foreshortened plate: the
-  focal length runs about 2% short (so speeds about 1-2 mph off), and a tape error of a few inches moves
-  it further. At 720p the plate is too small to refine and about 1 in 12 click draws is refused as
-  inconsistent; film at 1080p.
+- From behind the pitcher, the speed leans on where the glove takes the ball (2 +- 2 ft behind the plate unless measured, about
+  1 mph per foot). A pitch that gets past the catcher and is lost within about 7 ft of that point, or a net whose distance was
+  not entered, shifts it; the result says when the catch was used. With *No catcher* it rests on the ball's size alone.
+- Filmed from behind home plate, a ball that stays in line with the pitcher's arm for the first moments may be picked up late
+  without a warning; one test clip read 7 mph fast that way. If the release frame looks late, use **Set release here**.
+- From the release, the camera's scale rests on the taped position and a small, foreshortened plate: the focal length is good
+  to about 0.6% at 1080p and 1% at 720p, and a tape error of a few inches still moves the result.
 - Air density comes from the altitude entered (sea level by default); temperature and humidity are ignored.
 
 ## Swing mechanics
@@ -320,8 +384,9 @@ built from Driveline's hitting data (`assets/swing/`).
 
 1. **Pose:** MediaPipe Pose Landmarker (full / heavy / lite) gives 2D image landmarks and pelvis-centred 3D
    landmarks for every frame.
-2. **Clean-up:** left/right swaps are repaired (both hands sit on the bat, so arms are judged by the elbows),
-   short gaps interpolated, blurred hand frames bridged, and joints low-pass filtered (12 Hz body, 18 Hz arms).
+2. **Tracking repair:** the same extra passes, motion prior and reconstruction as for pitching (see above), with a prior learned
+   from the Driveline swings. Without it, left/right swaps are repaired (both hands sit on the bat, so arms are judged by the
+   elbows) and short gaps bridged. Joints are low-pass filtered (12 Hz body, 18 Hz arms).
 3. **Batting side:** a right-handed hitter turns counter-clockwise seen from above, a left-hander clockwise;
    hips and shoulders turn about 100 degrees each, which the 3D pose shows whichever way the camera faces. The
    striding foot decides if the turn is unclear. A setting that contradicts a clear turn is overridden (the
@@ -329,18 +394,18 @@ built from Driveline's hitting data (`assets/swing/`).
 4. **Lab frame:** the stride at foot plant sets the direction to the pitcher. A square camera keeps the image
    axis instead; left-handers are mirrored so every formula assumes a right-hander.
 5. **Events:**
-   - *Contact*, side-on: the hands peak about 61 ms before contact and slow down while the bat whips through,
-     so contact is the peak of the hands' speed relative to the pelvis as the camera sees it, plus that offset.
-     From behind, the hands move along the camera axis, so contact is the mean of the 3D hand-speed peak and
-     the shoulder-rotation peak, each plus its own offset.
+   - *Contact* is the weighted mean of three timings: the motion prior's, the peak hand speed (about 60 ms before contact) and
+     the peak shoulder-rotation speed (about 40 ms before), each plus its calibrated offset. The hands are timed in the image
+     when the camera is square side-on and in 3D from any other angle. Hands that were blurred are left out, and contact is
+     marked *estimated*.
    - *Foot plant*: the front foot is down flat - after the stride, the lead ankle is slow and back at its
      planted height (side-on) or position (behind).
    - *Load*: the maximum hip coil (most closed pelvis rotation) before foot plant.
    - *Leg lift*: the highest lead-knee point, when the knee then drops at least 0.06 leg lengths.
 6. **Metrics** are geometric definitions (`pitchlab/swing/metrics.py`), identical for video and for the Driveline data.
 7. **Reference** (`scripts/swing_build_reference.py`): the same code runs on Driveline's 360 Hz joint centres after
-   simulating phone video: resampling to 240/120/60 fps, per-frame plus slowly drifting joint noise,
-   pelvis-centring, the app's filter, hand dropout around contact, and a perspective camera at a random tripod
+   simulating phone video: resampling to 240/120/60/30 fps, per-frame plus slowly drifting joint noise,
+   pelvis-centring, the app's filter, hands blurred out around contact and reconstructed by a prior that has not seen that hitter, and a perspective camera at a random tripod
    position. Percentiles, confidence ratings, event calibration and the models all come from these clips.
 
 ### What the Driveline data showed
@@ -369,50 +434,56 @@ Driveline's scale: a rescale makes a table value disagree with the time-series c
 related metrics (for example peak separation and separation at foot plant) on different scales. The
 validation page lists both means where the scales differ.
 
-| Metric | Validity r | Reliability r (240 / 120 / 60 fps) | Confidence at 240 fps |
+| Metric | Validity r | Reliability r (240 / 120 / 60 / 30 fps) | Confidence at 240 fps |
 |---|---|---|---|
-| Stride length | – | 0.98 / 0.96 / 0.95 | high |
-| Stride direction | – | 0.96 / 0.93 / 0.90 | high |
-| Peak lead knee bend in the stride | 1.00 | 0.99 / 0.99 / 0.98 | high |
-| Lead knee flexion at foot plant | – | 0.86 / 0.79 / 0.73 | high |
-| Lead knee flexion at contact | – | 0.93 / 0.90 / 0.86 | high |
-| Lead knee extension, foot plant to contact | – | 0.88 / 0.82 / 0.75 | high |
-| Forward move: peak pelvis speed | 0.69 | 0.89 / 0.84 / 0.81 | medium |
-| Hip coil at load | 0.99 | 0.97 / 0.96 / 0.94 | high |
-| Shoulder coil at load | 0.75 | 0.95 / 0.92 / 0.89 | medium |
-| Pelvis rotation at foot plant | – | 0.61 / 0.55 / 0.48 | medium |
-| Shoulder rotation at foot plant | – | 0.64 / 0.45 / 0.44 | medium |
-| Hip-shoulder separation at foot plant | – | 0.75 / 0.70 / 0.55 | medium |
-| Peak hip-shoulder separation | 0.72 | 0.95 / 0.94 / 0.90 | medium |
-| Pelvis rotation at contact | – | 0.94 / 0.91 / 0.89 | high |
-| Forward tilt at load | 0.81 | 0.98 / 0.97 / 0.96 | high |
-| Peak side bend | 0.90 | 0.99 / 0.98 / 0.97 | high |
-| Rear elbow flexion at foot plant | – | 0.82 / 0.73 / 0.65 | high |
-| Rear elbow height at foot plant | – | 0.81 / 0.75 / 0.68 | high |
-| Lead elbow flexion at contact | – | 0.90 / 0.88 / 0.80 | high |
-| Peak pelvis rotation speed | 0.96 | 0.81 / 0.72 / 0.66 | high |
-| Peak shoulder rotation speed | 0.53 | 0.89 / 0.84 / 0.79 | low |
-| Peak lead arm speed | 0.94 | 0.79 / 0.77 / 0.70 | medium |
-| Peak hand speed | 0.66 | 0.87 / 0.80 / 0.77 | medium |
-| Pelvis-to-shoulder peak timing | – | 0.53 / 0.48 / 0.34 | low |
-| Foot plant to contact | – | 0.53 / 0.47 / 0.44 | low |
+| Stride length | – | 0.98 / 0.97 / 0.95 / 0.94 | high |
+| Stride direction | – | 0.96 / 0.95 / 0.92 / 0.89 | high |
+| Peak lead knee bend in the stride | 1.00 | 0.99 / 0.99 / 0.98 / 0.97 | high |
+| Lead knee flexion at foot plant | – | 0.85 / 0.80 / 0.72 / 0.62 | high |
+| Lead knee flexion at contact | – | 0.94 / 0.91 / 0.88 / 0.81 | high |
+| Lead knee extension, foot plant to contact | – | 0.88 / 0.83 / 0.75 / 0.63 | high |
+| Forward move: peak pelvis speed | 0.69 | 0.88 / 0.84 / 0.82 / 0.81 | medium |
+| Hip coil at load | 0.99 | 0.98 / 0.96 / 0.93 / 0.92 | high |
+| Shoulder coil at load | 0.75 | 0.94 / 0.91 / 0.89 / 0.85 | medium |
+| Pelvis rotation at foot plant | – | 0.63 / 0.56 / 0.47 / 0.35 | medium |
+| Shoulder rotation at foot plant | – | 0.74 / 0.66 / 0.44 / 0.32 | medium |
+| Hip-shoulder separation at foot plant | – | 0.70 / 0.64 / 0.62 / 0.53 | medium |
+| Peak hip-shoulder separation | 0.72 | 0.95 / 0.93 / 0.89 / 0.84 | medium |
+| Pelvis rotation at contact | – | 0.94 / 0.93 / 0.90 / 0.85 | high |
+| Forward tilt at load | 0.81 | 0.98 / 0.97 / 0.95 / 0.94 | high |
+| Peak side bend | 0.90 | 0.99 / 0.98 / 0.97 / 0.95 | high |
+| Rear elbow flexion at foot plant | – | 0.84 / 0.76 / 0.71 / 0.56 | high |
+| Rear elbow height at foot plant | – | 0.78 / 0.73 / 0.65 / 0.56 | medium |
+| Lead elbow flexion at contact | – | 0.91 / 0.88 / 0.82 / 0.80 | high |
+| Peak pelvis rotation speed | 0.96 | 0.79 / 0.71 / 0.68 / 0.63 | medium |
+| Peak shoulder rotation speed | 0.53 | 0.88 / 0.82 / 0.80 / 0.78 | low |
+| Peak lead arm speed | 0.94 | 0.80 / 0.76 / 0.73 / 0.79 | high |
+| Peak hand speed | 0.66 | 0.85 / 0.81 / 0.76 / 0.77 | medium |
+| Pelvis-to-shoulder peak timing | – | 0.51 / 0.42 / 0.40 / 0.29 | low |
+| Foot plant to contact | – | 0.50 / 0.50 / 0.36 / 0.32 | low |
 
 Peak shoulder rotation speed is low because the shoulder joints ride on the shoulder blades: the shoulder line
 turns faster than Driveline's thorax segment (mean 1,210 vs 915 deg/s). Peak hand speed is compared with
 Driveline's Blast-style hand speed, which is absolute rather than relative to the pelvis.
 
-Event timing on simulated video, median / 90th-percentile absolute error (side-on; the hands blurred out of
-tracking around contact in 5% / 20% / 45% of clips at 240 / 120 / 60 fps):
+Event timing on simulated side-on video, median / 90th-percentile absolute error (the hands blurred out of tracking
+around contact in a share of clips that grows as the frame rate drops):
 
-| Event | 240 fps | 120 fps | 60 fps |
-|---|---|---|---|
-| Contact | 5.6 / 14 ms | 5.6 / 18 ms | 8.3 / 19 ms |
-| Foot plant | 12.5 / 43 ms | 13.9 / 54 ms | 19.4 / 71 ms |
-| Load (max hip coil) | 15.3 / 79 ms | 22.2 / 108 ms | 27.8 / 157 ms |
-| Leg lift | 20.8 / 62 ms | 25.0 / 69 ms | 30.6 / 81 ms |
+| Event | 240 fps | 120 fps | 60 fps | 30 fps |
+|---|---|---|---|---|
+| Contact | 4.2 / 12 ms | 5.6 / 14 ms | 8.3 / 17 ms | 8.3 / 19 ms |
+| Foot plant | 13.9 / 50 ms | 13.9 / 53 ms | 19.4 / 69 ms | 26.4 / 81 ms |
+| Load (max hip coil) | 19.4 / 96 ms | 25.0 / 114 ms | 27.8 / 136 ms | 33.3 / 186 ms |
+| Leg lift | 23.6 / 65 ms | 25.0 / 75 ms | 25.0 / 81 ms | 30.6 / 94 ms |
 
-From behind the catcher, contact from the 3D hands and shoulders times to 5.6 / 15 ms at 240 fps (the image
-signal alone missed by more than 50 ms in half the swings). The load error has a long tail because the hips
+From behind the catcher, contact times to 5.6 / 14 ms at 240 fps and 8.3 / 17 ms at 60; foot plant is weaker there
+(p90 81-94 ms), so ratings and percentiles are kept per camera view as well as per frame rate.
+
+With the hands lost from 100 ms before contact to 40 ms after it, contact is timed from the body (49 hitters the prior had not
+seen): median / 90th percentile 11 / 22 ms at 30 fps, 8 / 22 at 60 and 6 / 17 at 120. It used to land in the follow-through,
+167-189 ms late, without a warning.
+
+The load error has a long tail because the hips
 often sit near maximum coil for a while; the values measured there change little, as the reliability of the
 load metrics shows.
 
@@ -420,9 +491,9 @@ Models (5-fold cross-validation grouped by athlete, scored on simulated 240 fps 
 
 | Target | Inputs | MAE | R² | Guessing the mean | Height + weight only |
 |---|---|---|---|---|---|
-| Bat speed at contact | video metrics | 4.0 mph | -0.07 (hidden in app) | 3.8 mph | – |
-| Bat speed at contact | video metrics + height/weight | 3.2 mph | 0.29 | 3.8 mph | 3.5 mph |
-| Exit velocity | video metrics | 6.0 mph | -0.05 (hidden in app) | 5.8 mph | – |
+| Bat speed at contact | video metrics | 4.0 mph | -0.09 (hidden in app) | 3.8 mph | – |
+| Bat speed at contact | video metrics + height/weight | 3.3 mph | 0.28 | 3.8 mph | 3.5 mph |
+| Exit velocity | video metrics | 6.0 mph | -0.04 (hidden in app) | 5.8 mph | – |
 | Exit velocity | video metrics + height/weight | 5.4 mph | 0.12 (hidden in app) | 5.8 mph | 5.7 mph |
 
 Predictions with cross-validated R² below 0.25 are not shown as numbers.
@@ -434,9 +505,12 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
   simulation only approximates, so treat the ratings as best case. The full pipeline has not yet been run on
   real swing footage: the tests render Driveline swings into MediaPipe-format landmarks, and the one real
   pose-model run in the suite is a clip with no person in it.
-- From behind the catcher, contact timing relies on MediaPipe's depth estimate for the hands and shoulders,
-  which is noisier on real footage than in the simulation. Reference percentiles and confidence ratings are
-  computed for the recommended side-on camera. Film side-on when you can.
+- From behind the catcher, contact timing leans on MediaPipe's depth estimate for the hands and shoulders,
+  which is noisier on real footage than in the simulation. Film side-on when you can.
+- A camera 12-20 degrees off square is corrected for (those ratings drop a level); beyond 20 degrees rotation angles are
+  not reported.
+- A slow-motion clip uploaded without its capture frame rate is refused when the hands move at less than half a hitter's
+  usual speed; 60 fps footage played at 30 is close enough to a slow swing that it is mostly only warned about.
 - Peak hand speed is measured relative to the pelvis and converted to mph with the height you enter; it is not
   a bat-sensor reading. The bat itself is not tracked.
 - The reference group is 98 hitters, mostly college (517 of 677 swings), hitting machine pitches at about
@@ -458,7 +532,10 @@ MediaPipe models are Apache-2.0.
 ```
 pitchlab/            analysis package + FastAPI server (server.py) + static web UI (static/)
   pose.py            MediaPipe landmarker over a video
-  preprocess.py      swap repair, gap fill, handedness, lab frame
+  tracking.py        extra pose passes, choice between them, reconstruction of lost limbs (pitching and swing)
+  motion_prior.py    the statistical model of a delivery / swing behind it
+  preprocess.py      swap repair, handedness, camera angle, lab frame
+  storage.py         crash-safe JSON files, one lock per analysis
   events.py          release / peak knee height / foot plant / max layback
   kinematics.py      angle and rotation time series
   metrics.py         the 26 metric definitions
@@ -466,6 +543,7 @@ pitchlab/            analysis package + FastAPI server (server.py) + static web 
   reference.py       percentiles, display mapping, confidence
   model.py           velocity / elbow-torque models
   coaching.py        rule findings + Claude report
+  drills.py, drill_library.json  which number gets which drills, and the sourced drill library
   pipeline.py, jobs.py, render.py, video_io.py
   flight/            pitch tracking: geometry (camera), detect/blob/track/measure (ball), trajectory, spin,
                      render (tracer, seam strip), pipeline, jobs, api (routes under /api/flights)
@@ -473,6 +551,7 @@ pitchlab/            analysis package + FastAPI server (server.py) + static web 
   swing/             swing mechanics: preprocess, events, kinematics, metrics, driveline, reference, model,
                      coaching, render, pipeline, jobs, api (routes under /api/swings)
   static/swing.js    swing pages (list, upload, results, hitting reference)
+  static/drills.js, tour.js   the drills section and the first-visit tour
   static/tokens.css, base.css, app.css   the Console theme's tokens, the base rules, the screens
 scripts/             fetch_assets.py, build_reference.py (pitching); swing_fetch_assets.py, swing_build_reference.py
 tests/               pytest suite (synthetic skeletons, virtual-camera Driveline clips, API, rendering;

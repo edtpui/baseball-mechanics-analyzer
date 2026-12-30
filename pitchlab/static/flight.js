@@ -5,6 +5,8 @@
 const DISTANCES = [["60.5", "60 ft 6 in (high school and up)"], ["54", "54 ft (13-14U)"], ["50", "50 ft (12-13U)"],
                    ["46", "46 ft (Little League)"]];
 const MOUND_IN = { "60.5": 10, "54": 8, "50": 8, "46": 6 };
+const CATCHERS = [["auto", "Catcher, distance not measured"], ["measured", "Glove or net at a measured distance"],
+                  ["none", "No catcher: the ball flies on"]];
 const NS = "http://www.w3.org/2000/svg";
 
 export function flightViews(h) {
@@ -12,6 +14,21 @@ export function flightViews(h) {
   const active = s => ["uploading", "queued", "running"].includes(s);
   const sd = (v, d = 1) => (v === null || v === undefined ? "" : ` ±${fmtNum(v, d)}`);
   const num = (v, d = 1) => (v === null || v === undefined ? "–" : fmtNum(v, d));
+
+  // where the ball ends up: a choice, and the measured distance when there is one
+  function catcherFields(catcher, catchFt) {
+    const sel = el("select", { "aria-label": "Behind the plate" }, CATCHERS.map(([v, t]) => el("option", { value: v, text: t })));
+    const dist = el("input", { type: "number", step: "any", min: 0, max: 30, value: catchFt ?? "", placeholder: "ft", style: "width:80px", "aria-label": "Distance behind the back tip of the plate, feet" });
+    const row = el("div", { class: "row" }, sel, el("span", {}, dist, el("span", { class: "muted small", text: " ft behind the back tip" })));
+    const sync = () => { row.lastChild.hidden = sel.value !== "measured"; };
+    const set = (c, ft) => { sel.value = c === "none" ? "none" : ft != null ? "measured" : "auto"; dist.value = ft ?? ""; sync(); };
+    sel.addEventListener("change", sync);
+    set(catcher, catchFt);
+    const get = () => ({ catcher: sel.value === "none" ? "none" : "auto", catch_ft: sel.value === "measured" && isFinite(parseFloat(dist.value)) ? parseFloat(dist.value) : null });
+    const problem = () => (sel.value !== "measured" || (dist.value !== "" && +dist.value >= 0 && +dist.value <= 30) ? null : "Enter how far behind the plate the glove or net is (0 to 30 ft), or choose another option.");
+    return { row, sel, dist, set, get, problem };
+  }
+  const CATCH_HELP = "Filmed from the mound, the speed leans on where the ball stops. Unmeasured, a glove about 2 ft behind the back tip of the plate is assumed; each foot it is off costs about 1 mph.";
 
   // ---------------------------------------------------------------- list
   async function list() {
@@ -30,7 +47,7 @@ export function flightViews(h) {
       const heads = [["Clip"], ["Uploaded"], ["Status"], ["Velocity", "num"], ["Spin", "num"], ["Tilt"], ["IVB", "num"], ["HB (arm side)", "num"], ["Result"]];
       const tb = el("tbody");
       for (const m of items) {
-        const s = m.summary;
+        const s = m.status === "done" ? m.summary : null;
         const status = m.status === "calibrate" ? el("span", { class: "status queued", text: "Mark the field" }) : statusCell(m);
         tb.append(el("tr", {},
           el("td", {}, el("a", { href: `#/f/${m.id}`, text: m.options?.label || m.filename })),
@@ -70,6 +87,7 @@ export function flightViews(h) {
     const dist = el("select", { name: "distance_ft" }, DISTANCES.map(([v, t]) => el("option", { value: v, text: t })));
     const mound = n("mound_in", { min: 0, max: 18, value: 10 });
     dist.addEventListener("change", () => { mound.value = MOUND_IN[dist.value] ?? 10; });
+    const catcher = catcherFields("auto", null);
     const status = el("div", { class: "small muted", role: "status" });
     const bar = el("div", { class: "progress", hidden: true }, el("span", { style: "width:0%" }));
     const submit = el("button", { type: "submit", text: "Upload" });
@@ -79,8 +97,10 @@ export function flightViews(h) {
       el("label", { class: "f", text: "Throwing hand" }), radioGroup("throws", [["R", "Right"], ["L", "Left"]], "R"),
       el("label", { class: "f", text: "Pitching distance" }), dist,
       el("label", { class: "f", text: "Mound height" }), el("div", { class: "row" }, mound, el("span", { class: "muted small", text: "in above home plate" })),
+      el("label", { class: "f", text: "Behind the plate" }), catcher.row,
+      el("div", { class: "help", text: CATCH_HELP }),
       el("div", { class: "sep", text: "Capture" }),
-      el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row" }, n("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
+      el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row", "data-tour": "capture" }, n("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
       el("div", { class: "help", text: "Leave empty unless the clip is a slow-motion export that plays slowed down; then enter the rate it was filmed at (e.g. 240)." }),
       el("label", { class: "f", text: "Trim (seconds)" }), el("div", { class: "row" }, n("trim_start_s", { min: 0, placeholder: "start" }), "to", n("trim_end_s", { min: 0, placeholder: "end" })),
       el("div", { class: "help", text: "Optional. Keep about 1 s before release to 0.5 s after the catch; at most 10 s at 240 fps." }),
@@ -92,6 +112,7 @@ export function flightViews(h) {
     form.addEventListener("submit", async e => {
       e.preventDefault();
       if (!file.files.length) { status.textContent = "Choose a video first."; return; }
+      if (catcher.problem()) { status.textContent = catcher.problem(); return; }
       const fd0 = new FormData(form);
       const fd = new FormData();
       fd.append("file", file.files[0]);
@@ -99,6 +120,9 @@ export function flightViews(h) {
         const v = fd0.get(k);
         if (v !== null && v !== "") fd.append(k, v);
       }
+      const c = catcher.get();
+      fd.append("catcher", c.catcher);
+      if (c.catch_ft !== null) fd.append("catch_ft", c.catch_ft);
       submit.disabled = true; bar.hidden = false; status.textContent = "Uploading…";
       try {
         const res = await uploadXHR(fd, f => { bar.firstChild.style.width = `${Math.round(f * 100)}%`; status.textContent = `Uploading… ${Math.round(f * 100)}%`; }, "/api/flights");
@@ -110,7 +134,7 @@ export function flightViews(h) {
         el("li", {}, el("strong", { text: "Just behind the pitcher (as PitchLab films): " }), "tripod 3-6 ft behind the rubber and 1-2 ft to the throwing-arm side, about chest high, upright or landscape, aimed at the catcher so home plate is in the picture. A tripod 5-8 ft to the arm side, level with the rubber, also works."),
         el("li", {}, el("strong", { text: "Measure where the camera stands: " }), "lens height, how far ahead of (or behind) the front of the rubber, and how far to the side of the mound-plate line. The plate alone is too small to place the camera."),
         el("li", {}, el("strong", { text: "Home plate in view, camera still: " }), "the plate must be visible in at least one frame (start before the catcher sets up). No zoom or panning while filming."),
-        el("li", {}, el("strong", { text: "240 fps slow motion. " }), "Spin from the seams needs 240 fps and the ball at least 14 px across near the plate; 120 fps gives velocity and movement only."),
+        el("li", {}, el("strong", { text: "240 fps slow motion. " }), "Spin from the seams needs 240 fps and the ball at least 14 px across; 120 fps gives velocity and movement only. A 60 fps clip is accepted, with a wider margin on every number."),
         el("li", {}, el("strong", { text: "Bright light, fast shutter: " }), "outdoors in daylight works best; the ball must stand out from what is behind it."),
         el("li", {}, el("strong", { text: "One pitch per clip, " }), "from before the delivery until the ball is in the glove and a moment after: from behind the pitcher the catch fixes the far end of the flight."),
         el("li", {}, el("strong", { text: "Behind home plate " }), "(10-15 ft back, plate and rubber in view, no tape needed) also works; spin is then read near the plate.")));
@@ -159,9 +183,13 @@ export function flightViews(h) {
       el("p", { class: "small muted", text: meta.phase === "analyze" ? "Finding and measuring the ball, fitting the flight and reading the seams usually takes 20-60 s." : "Building a picture of the field with the people removed, for marking home plate and the rubber." })));
   }
 
+  async function rerun(meta, refresh) {
+    try { await api(`/api/flights/${meta.id}/analyze`, { method: "POST" }); await refresh(); } catch (e) { alert(e.message); }
+  }
+
   function renderFailed(root, data, refresh) {
     const meta = data.meta;
-    const again = data.calibration ? el("button", { text: "Run again", onclick: async () => { await api(`/api/flights/${meta.id}/analyze`, { method: "POST" }); refresh(); } }) : null;
+    const again = el("button", { text: "Run again", onclick: () => rerun(meta, refresh) });
     const remark = data.calibration ? el("button", { class: "secondary", text: "Re-mark the field", onclick: () => renderCalibrate(root, data, refresh) }) : null;
     root.replaceChildren(headRow(meta, remark, again), errorBox(meta.error || "The analysis failed.",
       el("p", { class: "small", style: "margin-top:8px" }, "Check the filming checklist on the ", el("a", { href: "#/flights/new", text: "upload page" }),
@@ -211,7 +239,26 @@ export function flightViews(h) {
       const t = tape();
       return marks.plate.length === 5 && (marks.rubber.length === 2 || (t.h !== null && t.ahead !== null && t.side !== null));
     };
-    [camH, camAhead, camSide, sideSel].forEach(x => x.addEventListener("input", () => { check.disabled = !ready(); }));
+    const catcher = catcherFields(prev?.catcher ?? opts.catcher, prev?.catcher ? prev.catch_ft : opts.catch_ft);
+    distIn.addEventListener("change", () => { moundIn.value = MOUND_IN[distIn.value] ?? moundIn.value; });
+    // the server works with the marks last checked: after any edit they have to be checked again
+    let edits = 0;
+    const invalidate = () => {
+      edits++; overlay = null; analyze.disabled = true; check.disabled = !ready();
+      summary.textContent = ready() ? "Changed: check the marks again before analysing." : "";
+    };
+    for (const x of [camH, camAhead, camSide, sideSel, distIn, moundIn, catcher.sel, catcher.dist]) {
+      x.addEventListener(x.tagName === "SELECT" ? "change" : "input", invalidate);
+    }
+    const fill = rec => {
+      const v = String(rec.distance_ft);
+      if (![...distIn.options].some(o => o.value === v)) distIn.append(el("option", { value: v, text: `${v} ft` }));
+      distIn.value = v; moundIn.value = rec.mound_in;
+      camH.value = rec.camera_height_ft ?? ""; camAhead.value = rec.camera_ahead_ft ?? "";
+      camSide.value = rec.camera_side_ft != null ? Math.abs(rec.camera_side_ft) : "";
+      sideSel.value = rec.camera_side_ft > 0 ? "1" : "-1";
+      catcher.set(rec.catcher, rec.catch_ft);
+    };
     const check = el("button", { class: "secondary", text: "Check marks" });
     const analyze = el("button", { text: "Analyze pitch", disabled: !prev });
     const copySel = el("select", { "aria-label": "Copy the marks of another clip" }, el("option", { value: "", text: "Copy marks from another clip…" }));
@@ -299,8 +346,7 @@ export function flightViews(h) {
       if (Math.hypot(cx - drag.start[0], cy - drag.start[1]) > 4) drag.moved = true;
       if (drag.target) {
         const [kind, i] = drag.target;
-        marks[kind][i] = toImg(cx, cy);
-        overlay = null;
+        if (drag.moved) { marks[kind][i] = toImg(cx, cy); invalidate(); }
       } else if (drag.moved) {
         view.ox += cx - drag.last[0]; view.oy += cy - drag.last[1];
       }
@@ -315,7 +361,8 @@ export function flightViews(h) {
         if (p[0] >= 0 && p[1] >= 0 && p[0] <= img.naturalWidth && p[1] <= img.naturalHeight) {
           if (marks.plate.length < 5) marks.plate.push(p);
           else if (marks.rubber.length < 2) marks.rubber.push(p);
-          overlay = null;
+          else { drag = null; return; }
+          invalidate();
         }
       }
       drag = null;
@@ -324,7 +371,7 @@ export function flightViews(h) {
     canvas.addEventListener("contextmenu", e => {
       e.preventDefault();
       const t = hit(...pos(e));
-      if (t) { marks[t[0]].splice(t[1], 1); overlay = null; draw(); }
+      if (t) { marks[t[0]].splice(t[1], 1); invalidate(); draw(); }
     });
     const zoomAt = (cx, cy, f) => {
       const ns = Math.min(Math.max(view.s * f, 0.05), 40);
@@ -363,14 +410,17 @@ export function flightViews(h) {
     }
 
     check.addEventListener("click", async () => {
+      if (catcher.problem()) { summary.textContent = catcher.problem(); return; }
       check.disabled = true; summary.textContent = "Solving the camera…";
+      const sent = edits;
       try {
-        const body = { plate_px: marks.plate, rubber_px: marks.rubber, image: imageSource, distance_ft: parseFloat(distIn.value), mound_in: parseFloat(moundIn.value) };
+        const body = { plate_px: marks.plate, rubber_px: marks.rubber, image: imageSource, distance_ft: parseFloat(distIn.value), mound_in: parseFloat(moundIn.value), ...catcher.get() };
         const t = tape();
         if (t.h !== null) body.camera_height_ft = t.h;
         if (t.ahead !== null) body.camera_ahead_ft = t.ahead;
         if (t.side !== null) body.camera_side_ft = t.side;
-        showResult(await api(`/api/flights/${meta.id}/calibration`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
+        const rec = await api(`/api/flights/${meta.id}/calibration`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (sent === edits) showResult(rec);
       } catch (e) { summary.textContent = e.message; analyze.disabled = true; }
       finally { check.disabled = !ready(); }
     });
@@ -378,7 +428,8 @@ export function flightViews(h) {
       if (!copySel.value) return;
       summary.textContent = "Copying the marks…";
       try {
-        const rec = await api(`/api/flights/${meta.id}/calibration`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ copy_from: copySel.value }) });
+        const rec = await api(`/api/flights/${meta.id}/calibration`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ copy_from: copySel.value, ...catcher.get() }) });
+        fill(rec);
         marks.plate = rec.plate_px.map(p => [...p]); marks.rubber = rec.rubber_px.map(p => [...p]);
         srcSel.value = "background"; syncSrc(); await loadImage();
         showResult(rec);
@@ -395,8 +446,8 @@ export function flightViews(h) {
       el("button", { class: "secondary", title: "Zoom in", text: "+", onclick: () => zoomAt(...centre(), 1.5) }),
       el("button", { class: "secondary", title: "Zoom out", text: "−", onclick: () => zoomAt(...centre(), 1 / 1.5) }),
       el("button", { class: "secondary", text: "Fit", onclick: () => fit() }),
-      el("button", { class: "secondary", text: "Undo", onclick: () => { (marks.rubber.length ? marks.rubber : marks.plate).pop(); overlay = null; draw(); } }),
-      el("button", { class: "secondary", text: "Clear", onclick: () => { marks.plate = []; marks.rubber = []; overlay = null; draw(); } }),
+      el("button", { class: "secondary", text: "Undo", onclick: () => { (marks.rubber.length ? marks.rubber : marks.plate).pop(); invalidate(); draw(); } }),
+      el("button", { class: "secondary", text: "Clear", onclick: () => { marks.plate = []; marks.rubber = []; invalidate(); draw(); } }),
       counter);
     const back = data.result ? el("button", { class: "secondary", text: "Back to the results", onclick: () => refresh() }) : null;
     root.replaceChildren(headRow(meta, back),
@@ -412,6 +463,8 @@ export function flightViews(h) {
           el("div", { class: "fields compact" },
             el("label", { class: "f", text: "Pitching distance" }), distIn,
             el("label", { class: "f", text: "Mound height (in)" }), moundIn,
+            el("label", { class: "f", text: "Behind the plate" }), catcher.row,
+            el("div", { class: "help", text: CATCH_HELP }),
             el("div", { class: "sep", text: "Camera position (tape measure)" }),
             el("label", { class: "f", text: "Lens height" }), camH,
             el("label", { class: "f", text: "Ahead of rubber" }), camAhead,
@@ -422,10 +475,13 @@ export function flightViews(h) {
           copySel, summary)));
     new ResizeObserver(() => { if (img.naturalWidth) fit(); }).observe(wrap);
     await loadImage();
-    if (prev) {
-      try { showResult(await api(`/api/flights/${meta.id}/calibration`, { method: "POST", headers: { "Content-Type": "application/json" },
+    if (prev && edits === 0) {
+      try { const rec = await api(`/api/flights/${meta.id}/calibration`, { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ plate_px: prev.plate_px, rubber_px: prev.rubber_px, image: prev.image, distance_ft: prev.distance_ft, mound_in: prev.mound_in,
-          camera_height_ft: prev.camera_height_ft, camera_ahead_ft: prev.camera_ahead_ft, camera_side_ft: prev.camera_side_ft }) })); }
+          camera_height_ft: prev.camera_height_ft, camera_ahead_ft: prev.camera_ahead_ft, camera_side_ft: prev.camera_side_ft,
+          catcher: prev.catcher ?? catcher.get().catcher, catch_ft: prev.catcher ? prev.catch_ft : catcher.get().catch_ft }) });
+        if (edits === 0) showResult(rec);
+      }
       catch { /* stale marks: the user re-marks */ }
     }
   }
@@ -489,7 +545,7 @@ export function flightViews(h) {
     document.addEventListener("keydown", keyHandler);
     onTeardown(() => document.removeEventListener("keydown", keyHandler));
     const rel = r.release;
-    const catchText = r.catch?.used ? " · far end anchored at the catch" : "";
+    const catchText = r.catch?.used ? ` · far end anchored at the catch, ${r.catch.measured ? "measured" : "assumed"} ${num(r.catch.behind_plate_ft)} ft behind the plate` : "";
     const relText = { auto: "first frame the ball was seen out of the hand", manual: "set by you", estimated: "not seen - estimated from the flight" }[rel.source] || rel.source;
     const relStatus = el("span", { class: "small muted", role: "status" });
     const setRel = async frame => {
@@ -497,7 +553,7 @@ export function flightViews(h) {
       try { const out = await api(`/api/flights/${id}/release`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ frame }) }); refresh(out); }
       catch (e) { relStatus.textContent = e.message; }
     };
-    const relRow = el("div", { class: "release-row" },
+    const relRow = el("div", { class: "release-row", "data-tour": "events" },
       el("span", {}, el("strong", { text: "Release: " }), rel.frame != null ? `frame ${rel.frame - tr.first_frame + 1}` : "–", el("span", { class: "muted small", text: ` (${relText})${catchText}` })),
       el("button", { class: "ghost", text: "Go to", disabled: rel.frame == null, onclick: () => seek(rel.frame - tr.first_frame) }),
       el("button", { class: "secondary", text: "Set release here", title: "Step to the frame where the ball leaves the hand (keys , and .) and click", onclick: () => setRel(tr.first_frame + current()) }),
@@ -520,10 +576,10 @@ export function flightViews(h) {
       tile("Induced vertical break", `${num(p.ivb_in)} in`, `${sd(u.ivb_in).trim()} · with gravity ${num(p.vb_in)} in`),
       tile("Horizontal break", arm == null ? "–" : `${num(Math.abs(arm))} in`, arm == null ? "" : `${arm >= 0 ? "arm side" : "glove side"}${sd(u.hb_in)}`),
       tile("Active spin from movement", mv.active_rpm_est ? `≈${Math.round(mv.active_rpm_est)} rpm` : "–", "Magnus lift model, about ±20%"),
-      tile("Release point", `${num(p.release_height_ft)} ft`, `height · side ${num(Math.abs(p.release_side_ft))} ft ${p.release_side_ft >= 0 ? "1B" : "3B"} · extension ${num(p.extension_ft)} ft`),
-      tile("Location", p.strike ? "Strike" : "Ball", `${num(Math.abs(p.plate_x_in))} in ${p.plate_x_in >= 0 ? "1B side" : "3B side"} of centre, ${num(p.plate_z_in)} in high`));
+      tile("Release point", `${num(p.release_height_ft)} ft`, `height${sd(u.release_height_ft)} · side ${num(Math.abs(p.release_side_ft))} ft ${p.release_side_ft >= 0 ? "1B" : "3B"}${sd(u.release_side_ft)} · extension ${num(p.extension_ft)} ft${rel.observed ? sd(u.extension_ft) : " (assumed: release not seen)"}`),
+      tile("Location", p.strike ? "Strike" : "Ball", `${num(Math.abs(p.plate_x_in))} in ${p.plate_x_in >= 0 ? "1B side" : "3B side"} of centre${sd(u.plate_x_in)}, ${num(p.plate_z_in)} in high${sd(u.plate_z_in)}`));
     const warnings = r.quality.warnings || [];
-    const warnBlock = warnings.length ? el("div", { style: "margin-top:4px" }, el("h3", { text: `Notes (${warnings.length})`, style: "margin-bottom:4px" }),
+    const warnBlock = warnings.length ? el("div", { style: "margin-top:4px", "data-tour": "warnings" }, el("h3", { text: `Notes (${warnings.length})`, style: "margin-bottom:4px" }),
       el("ul", { class: "warnings" }, warnings.map(w => el("li", { text: w })))) : el("p", { class: "small muted", text: "No warnings." });
 
     // details
@@ -543,9 +599,13 @@ export function flightViews(h) {
       el("p", { class: "small muted", style: "margin-top:10px", text: "The camera is solved from your marks and refined so the outlines of home plate and the rubber match the picture. The ball is found in every frame against a background with people removed, measured by its outer edge, and a constant-acceleration flight (the PITCHf/x model) is fitted through the camera. Its distance comes from the release point (pitching distance minus extension, when the ball is seen leaving the hand), the ball's apparent size and drag. Spin is the rotation that best lines a 3D seam model up with the stitches frame after frame. All accuracy figures come from synthetic clips; real footage has not been checked against a radar or a tracking unit." })));
 
     const remark = el("button", { class: "secondary", text: "Re-mark the field", onclick: () => renderCalibrate(root, data, refresh) });
+    const stale = data.marks_changed ? ["Field marks changed. ", "These numbers still use the marks this pitch was analysed with."]
+      : data.outdated ? ["Computed with an older version. ", "Ball tracking has improved since. Run it again from the stored video to get the current numbers; a release you set by hand is discarded."] : null;
     root.replaceChildren(headRow(meta, remark),
+      ...(stale ? [el("div", { class: "notice", role: "note" }, el("p", {}, el("strong", { text: stale[0] }), stale[1]),
+        el("div", { class: "row" }, el("button", { text: "Run again", onclick: () => rerun(meta, refresh) })))] : []),
       el("div", { class: "top-grid" },
-        el("section", { class: "block player" }, video, controls, relRow),
+        el("section", { class: "block player", "data-tour": "player" }, video, controls, relRow),
         el("section", { class: "block" }, tiles, warnBlock)),
       el("div", { class: "flight-grid" },
         section("Location", `zone ${fmtNum(r.setup.zone_bottom_in, 0)}-${fmtNum(r.setup.zone_top_in, 0)} in`, zonePlot(p, r.setup)),

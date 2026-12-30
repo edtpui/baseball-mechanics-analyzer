@@ -38,6 +38,10 @@ class Motion:
     heading_known: bool                   # +x of `pos` is the true direction to home plate
     fps: float
     arm_valid: np.ndarray | None = None   # (T,) throwing elbow/wrist really tracked (False = bridged)
+    event_hint: float | None = None       # release time from the motion prior, when it explains the clip
+    hand_timing: bool = True              # camera square to the arm side: the image hand can time release
+    foot_seen: np.ndarray | None = None   # (T,) lead ankle really seen in the picture
+    measured: np.ndarray | None = None    # (T, 12) joints really seen (False = reconstructed)
 
     def __post_init__(self) -> None:
         if self.pos.ndim != 3 or self.pos.shape[1:] != (len(J), 3):
@@ -187,4 +191,9 @@ def kinematics(m: Motion) -> dict[str, np.ndarray]:
                 out[f"{name}_pos"] = m.track[key] / s
                 out[f"{name}_speed"] = np.linalg.norm(derivative(out[f"{name}_pos"], t), axis=-1)
     out["arm_valid"] = m.arm_valid if m.arm_valid is not None else np.ones(len(t), dtype=bool)
+    if m.event_hint is not None:
+        out["event_hint"] = m.event_hint
+        out["hand_timing"] = m.hand_timing
+    if m.foot_seen is not None:
+        out["foot_seen"] = m.foot_seen
     return out

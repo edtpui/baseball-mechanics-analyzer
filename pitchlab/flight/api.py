@@ -10,11 +10,12 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from ..config import MAX_UPLOAD_MB
-from ..pipeline import read_json, write_json
+from ..storage import read_json
 from ..video_io import ALLOWED_EXTENSIONS
 from .geometry import CalibrationError
 from .jobs import FlightJobs, summary_of
-from .pipeline import FlightError, FlightOptions, calibrate_flight, frame_image, recompute_release
+from .pipeline import (FlightError, FlightOptions, calibrate_flight, calibration_changed, frame_image,
+                       recompute_release)
 
 CHUNK = 1 << 20
 
@@ -37,6 +38,8 @@ class CalibrationBody(BaseModel):
     camera_side_ft: float | None = Field(default=None, ge=-30, le=30)     # tape: + first-base side, - third-base side
     distance_ft: float | None = Field(default=None, ge=30, le=70)
     mound_in: float | None = Field(default=None, ge=0, le=18)
+    catcher: str | None = None                                            # auto | none; not given: as uploaded
+    catch_ft: float | None = Field(default=None, ge=0, le=30)             # glove or net behind the plate, measured
     copy_from: str | None = None
 
 
@@ -58,14 +61,15 @@ def make_router(jobs: FlightJobs) -> APIRouter:
 
     @r.get("")
     def list_flights() -> list[dict]:
-        return jobs.list()
+        return [m | {"outdated": jobs.outdated(m)} for m in jobs.list()]
 
     @r.post("", status_code=202)
     async def create_flight(
         file: UploadFile = File(...), throws: str = Form("R"), distance_ft: str | None = Form(None),
         mound_in: str | None = Form(None), zone_bottom_in: str | None = Form(None), zone_top_in: str | None = Form(None),
         capture_fps: str | None = Form(None), trim_start_s: str | None = Form(None), trim_end_s: str | None = Form(None),
-        pitcher_height_in: str | None = Form(None), altitude_ft: str | None = Form(None), label: str = Form(""),
+        pitcher_height_in: str | None = Form(None), altitude_ft: str | None = Form(None),
+        catcher: str = Form("auto"), catch_ft: str | None = Form(None), label: str = Form(""),
     ) -> dict:
         name = Path(file.filename or "upload").name
         suffix = Path(name).suffix.lower()
@@ -74,9 +78,9 @@ def make_router(jobs: FlightJobs) -> APIRouter:
         try:
             raw = dict(distance_ft=distance_ft, mound_in=mound_in, zone_bottom_in=zone_bottom_in, zone_top_in=zone_top_in,
                        capture_fps=capture_fps, trim_start_s=trim_start_s, trim_end_s=trim_end_s,
-                       pitcher_height_in=pitcher_height_in, altitude_ft=altitude_ft)
+                       pitcher_height_in=pitcher_height_in, altitude_ft=altitude_ft, catch_ft=catch_ft)
             kw = {k: v for k, v in ((k, _num(v)) for k, v in raw.items()) if v is not None}
-            opts = FlightOptions(throws=throws, label=label, **kw).validate()
+            opts = FlightOptions(throws=throws, catcher=catcher, label=label, **kw).validate()
         except (ValueError, TypeError) as exc:
             raise HTTPException(422, str(exc)) from None
         fid, d = jobs.create(name, suffix, opts)
@@ -97,9 +101,7 @@ def make_router(jobs: FlightJobs) -> APIRouter:
             raise
         finally:
             await file.close()
-        meta = read_json(d / "meta.json")
-        meta["size_bytes"] = written
-        write_json(d / "meta.json", meta)
+        jobs._write_meta(fid, size_bytes=written)
         jobs.submit(fid, "prepare")
         return {"id": fid}
 
@@ -112,6 +114,8 @@ def make_router(jobs: FlightJobs) -> APIRouter:
             out["calibration"] = read_json(d / "calibration.json")
         if meta.get("status") == "done" and (d / "result.json").exists():
             out["result"] = read_json(d / "result.json")
+            out["outdated"] = jobs.outdated(meta, out["result"])
+            out["marks_changed"] = calibration_changed(d)
         return out
 
     @r.delete("/{fid}", status_code=204)
@@ -161,6 +165,7 @@ def make_router(jobs: FlightJobs) -> APIRouter:
             payload = read_json(src) | {k: v for k, v in payload.items()
                                         if k in ("camera_height_ft", "camera_ahead_ft", "camera_side_ft") and v is not None}
             payload["image"] = "background"
+            payload |= {"catcher": body.catcher, "catch_ft": body.catch_ft}     # this clip's own, not the other's
         elif not body.plate_px:
             raise HTTPException(422, "mark all five corners of home plate")
         try:
@@ -170,28 +175,40 @@ def make_router(jobs: FlightJobs) -> APIRouter:
 
     @r.post("/{fid}/analyze", status_code=202)
     def analyze(fid: str) -> dict:
-        meta = meta_or_404(fid)
-        if busy(meta):
-            raise HTTPException(409, "already running")
-        d = jobs.path(fid)
-        if not (d / "background.png").exists():
-            raise HTTPException(409, "the clip was not prepared; upload it again")
-        if not (d / "calibration.json").exists():
-            raise HTTPException(409, "mark home plate and the rubber first")
-        jobs.submit(fid, "analyze")
+        meta_or_404(fid)
+        with jobs.lock(fid):
+            meta = meta_or_404(fid)
+            if busy(meta):
+                raise HTTPException(409, "already running")
+            d = jobs.path(fid)
+            if not (d / "background.png").exists():
+                if meta.get("status") != "failed" or not jobs._upload_complete(d, meta):
+                    raise HTTPException(409, "the clip was not prepared; upload it again")
+                jobs.submit(fid, "prepare")
+                return {"id": fid}
+            if not (d / "calibration.json").exists():
+                raise HTTPException(409, "mark home plate and the rubber first")
+            jobs.submit(fid, "analyze")
         return {"id": fid}
 
     @r.post("/{fid}/release")
     def release(fid: str, body: ReleaseBody) -> dict:
-        meta = meta_or_404(fid)
-        if meta.get("status") != "done":
-            raise HTTPException(409, "analysis is not finished")
-        try:
-            result = recompute_release(jobs.path(fid), meta, body.frame)
-        except (ValueError, FlightError) as exc:
-            raise HTTPException(422, str(exc)) from None
-        jobs.update_summary(fid, result)
-        return {"meta": jobs.meta(fid), "result": result}
+        meta_or_404(fid)
+        with jobs.lock(fid):
+            meta = meta_or_404(fid)
+            if meta.get("status") != "done":
+                raise HTTPException(409, "analysis is not finished")
+            d = jobs.path(fid)
+            outdated = jobs.outdated(meta, read_json(d / "result.json"))
+            try:
+                result = recompute_release(d, meta, body.frame)
+            except (ValueError, FlightError) as exc:
+                raise HTTPException(422, str(exc)) from None
+            jobs.update_summary(fid, result)
+            if outdated:                            # the new numbers still stand on the old version's ball track
+                jobs._write_meta(fid, old_pose=True)
+            return {"meta": jobs.meta(fid), "result": result, "calibration": read_json(d / "calibration.json"),
+                    "outdated": outdated, "marks_changed": calibration_changed(d)}
 
     @r.get("/{fid}/tracer.mp4")
     def tracer(fid: str) -> FileResponse:

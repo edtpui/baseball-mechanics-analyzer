@@ -1,9 +1,11 @@
 """Ball-flight analyses on disk and in the shared background worker.
 
 data/flights/<id>/ holds meta.json, the upload, background.png/.jpg (the people-removed frame used for
-marking the field and for detection), calibration.json, track.npz, result.json, tracer.mp4 and seams.jpg.
+marking the field and for detection), calibration.json (the marks), calibration_used.json (the marks the
+result was computed with), track.npz, result.json, tracer.mp4 and seams.jpg.
 Status runs uploading -> queued -> running (prepare) -> calibrate (waiting for the marks) -> queued ->
-running (analyze) -> done | failed; a new calibration or a re-run goes back through queued.
+running (analyze) -> done | failed; a new calibration or a re-run goes back through queued. An analysis cut off by
+a server restart is queued again in the phase it was in (Jobs.recover), so the marks are kept.
 """
 from __future__ import annotations
 
@@ -11,7 +13,7 @@ import time
 import uuid
 
 from ..jobs import Jobs, now
-from ..pipeline import read_json
+from ..storage import read_json
 from .pipeline import FlightOptions, analyze, options_dict, prepare
 
 
@@ -23,7 +25,8 @@ def summary_of(result: dict) -> dict:
             "ivb_in": None if p.get("ivb_in") is None else round(p["ivb_in"], 1),
             "hb_arm_side_in": None if p.get("hb_arm_side_in") is None else round(p["hb_arm_side_in"], 1),
             "strike": p.get("strike"), "fps": round(result["video"]["fps_effective"]),
-            "release_seen": result["release"]["observed"], "warnings": len(result["quality"]["warnings"])}
+            "release_seen": result["release"]["observed"], "warnings": len(result["quality"]["warnings"]),
+            "analysis_version": result.get("analysis_version")}
 
 
 class FlightJobs(Jobs):
@@ -37,7 +40,9 @@ class FlightJobs(Jobs):
         return flight_id, d
 
     def submit(self, flight_id: str, phase: str = "prepare") -> None:     # type: ignore[override]
-        self._write_meta(flight_id, status="queued", phase=phase, stage="Waiting in queue", progress=0.0, error=None)
+        # the old numbers go at once: if this run fails, there is no result they belong to
+        self._write_meta(flight_id, status="queued", phase=phase, stage="Waiting in queue", progress=0.0, error=None,
+                         summary=None, restarts=0, interrupted=False, old_pose=False)
         self._worker.submit(self._run, flight_id)
 
     def update_summary(self, flight_id: str, result: dict) -> None:

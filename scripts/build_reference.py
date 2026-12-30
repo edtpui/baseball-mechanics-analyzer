@@ -17,8 +17,10 @@ Usage:   .venv\\Scripts\\python.exe scripts\\build_reference.py
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,12 +40,16 @@ from pitchlab.events import (DEFAULT_CALIBRATION, Events, calib_for_view, detect
                              detect_fp, detect_pkh, release_hand_speed)
 from pitchlab.kinematics import kinematics  # noqa: E402
 from pitchlab.metrics import METRIC_KEYS, METRICS, compute_metrics, metric_definitions  # noqa: E402
+from pitchlab.motion_prior import learn_prior  # noqa: E402
+from pitchlab.skeleton import J, leg_length  # noqa: E402
+from pitchlab.tracking import PRIOR_FILE  # noqa: E402
 from pitchlab.model import BODY_FEATURES, FEATURES, TARGETS, train  # noqa: E402
 
 SEED = 20261120
-FPS_BUCKETS = (240, 120, 60)
+PRIOR_WINDOW_S = (-0.40, 0.16)     # around release; the lab trials end soon after it
+FPS_BUCKETS = (240, 120, 60, 30)
 NOMINAL_NOISE = 1.0
-TRAIN_CONFIGS = [(240, 0.5), (240, 1.0), (240, 1.5), (120, 1.0), (120, 1.5), (60, 1.0)]
+TRAIN_CONFIGS = [(240, 0.5), (240, 1.0), (240, 1.5), (120, 1.0), (120, 1.5), (60, 1.0)]    # 30 fps clips blur the arm so much that training on them hurt the rest
 MASK_HEADING_P = 0.25
 BEHIND_VIEW_P = 0.35          # share of training clips simulated from behind (no stride / momentum)
 VELO_BANDS = [(0, 80), (80, 85), (85, 90), (90, 200)]
@@ -112,13 +118,53 @@ def detected_metrics(tr: Trial, m, calib: dict, ratio: float) -> tuple[dict, Eve
     return compute_metrics(m, kin, ev, ratio), ev, kin
 
 
+def motion_prior(trials: list[Trial]):
+    """What a delivery looks like (pitchlab/motion_prior.py), learned from every pitch with a known release."""
+    ok = [t for t in trials if np.isfinite(t.events_s["br"])]
+    return learn_prior([(t.t - t.events_s["br"], t.pos) for t in ok], (J["r_hip"], J["l_hip"]), leg_length,
+                       PRIOR_WINDOW_S, [t.user for t in ok])
+
+
+PRIOR_FOLDS = 5
+_fold_priors: dict[int, object] = {}
+
+
+def fold_priors(trials: list[Trial]) -> dict[int, object]:
+    """Athlete -> a prior learned without that athlete: the simulated clips below must not be reconstructed by a
+    prior that has already seen the true motion."""
+    users = sorted({t.user for t in trials})
+    out = {}
+    for f in range(PRIOR_FOLDS):
+        held_out = set(users[f::PRIOR_FOLDS])
+        prior = motion_prior([t for t in trials if t.user not in held_out])
+        out |= {u: prior for u in held_out}
+    return out
+
+
+def _init_worker(priors: dict) -> None:
+    _fold_priors.update(priors)
+
+
+def _simulate(job: tuple):
+    tr, fps, noise, seed, kw = job
+    return simulate_video(tr, fps, noise, np.random.default_rng(seed), prior=_fold_priors[tr.user], **kw)
+
+
 def main() -> int:
     t_start = time.time()
     rng = np.random.default_rng(SEED)
     trials = load_trials()
+    order = {t.session_pitch: i for i, t in enumerate(trials)}
+    pool = ProcessPoolExecutor(min(8, os.cpu_count() or 1), initializer=_init_worker, initargs=(fold_priors(trials),))
+
+    def simulate(stage: int, chosen: list[Trial], fps: float, noise: float = NOMINAL_NOISE, **kw) -> list:
+        """Simulated clips of the chosen pitches; every pitch of every stage has its own seed, so the result does
+        not depend on how the work is spread. `kw` values may be lists, one entry per pitch."""
+        jobs = [(tr, fps, noise, [SEED, stage, order[tr.session_pitch]],
+                 {k: v[i] if isinstance(v, list) else v for k, v in kw.items()}) for i, tr in enumerate(chosen)]
+        return list(pool.map(_simulate, jobs, chunksize=8))
     print(f"loaded {len(trials)} Driveline pitches from {len({t.user for t in trials})} athletes")
-    # in file order: simulations below draw from one seeded generator, and iterating a set (whose order
-    # changes with Python's per-process string hashing) gave every build slightly different numbers
+    # in file order, not a set's: its order changes with Python's per-process string hashing
     truth_order = [t.session_pitch for t in trials if valid_truth(t)]
     truth_ok = set(truth_order)
     print(f"{len(truth_ok)} pitches have usable force-plate/ball events")
@@ -157,9 +203,10 @@ def main() -> int:
 
     # 2. calibrate the detectors on simulated 240 fps video (no arm blur: calibration needs clean timing)
     by_sp = {t.session_pitch: t for t in trials}
-    clean240 = {sp: simulate_video(by_sp[sp], 240, NOMINAL_NOISE, rng) for sp in truth_order}
+    calib_trials = [by_sp[sp] for sp in truth_order]
+    clean240 = dict(zip(truth_order, simulate(1, calib_trials, 240)))
     kin_clean = {sp: kinematics(m) for sp, m in clean240.items()}
-    behind240 = {sp: simulate_video(by_sp[sp], 240, NOMINAL_NOISE, rng, view="behind") for sp in truth_order}
+    behind240 = dict(zip(truth_order, simulate(2, calib_trials, 240, view="behind")))
     kin_behind = {sp: kinematics(m) for sp, m in behind240.items()}
     true_ix = lambda sp, m, k: int(np.argmin(np.abs(m.t - by_sp[sp].events_s[k])))
 
@@ -207,7 +254,7 @@ def main() -> int:
             "br_hand_ahead": br_hand_ahead, "br_hand_offset_s": 0.0, "br_hand_path": br_hand_path}
     resid = [by_sp[sp].events_s["br"] - m.t[detect_events(m.t, kin_clean[sp], base).br] for sp, m in clean240.items()]
     br_hand_offset = float(np.median(resid))
-    sims240 = {tr.session_pitch: simulate_video(tr, 240, NOMINAL_NOISE, rng, dropout_p=arm_dropout_p(240)) for tr in trials}
+    sims240 = dict(zip(order, simulate(3, trials, 240, dropout_p=arm_dropout_p(240))))
     true_fp_br = [by_sp[s].events_s["br"] - by_sp[s].events_s["fp"] for s in truth_order]
     # first contact (10% body weight) to foot plant (100%): video finds the touch-down from heel and toe
     true_fc_fp = [by_sp[s].events_s["fp"] - by_sp[s].events_s["fc10"] for s in truth_order
@@ -239,8 +286,8 @@ def main() -> int:
     hand_speed: dict[str, dict[str, list]] = {"side": {}, "behind": {}}
     for fps in FPS_BUCKETS:
         rows, errs = {}, {k: [] for k in ("pkh", "fp", "mer", "br")}
-        for tr in trials:
-            m = sims240[tr.session_pitch] if fps == 240 else simulate_video(tr, fps, NOMINAL_NOISE, rng, dropout_p=arm_dropout_p(fps))
+        sims = list(sims240.values()) if fps == 240 else simulate(1000 + fps, trials, fps, dropout_p=arm_dropout_p(fps))
+        for tr, m in zip(trials, sims):
             met, ev, kin = detected_metrics(tr, m, calib, ratio)
             rows[tr.session_pitch] = met
             hand_speed["side"].setdefault(str(fps), []).append(release_hand_speed(m.t, kin["wrist_speed_bridged"], ev.br))
@@ -270,8 +317,7 @@ def main() -> int:
     # typical release hand speed per view and frame rate: the live plausibility check compares a clip to it
     for fps in FPS_BUCKETS:
         cal_b = calib_for_view(calib, "behind")
-        for tr in trials[::2]:
-            m = simulate_video(tr, fps, NOMINAL_NOISE, rng, view="behind", dropout_p=arm_dropout_p(fps))
+        for m in simulate(2000 + fps, trials[::2], fps, view="behind", dropout_p=arm_dropout_p(fps)):
             kin = kinematics(m)
             ev = detect_events(m.t, kin, cal_b)
             hand_speed["behind"].setdefault(str(fps), []).append(release_hand_speed(m.t, kin["wrist_speed_bridged"], ev.br))
@@ -293,22 +339,21 @@ def main() -> int:
 
     ratings = {str(f): {k: rating(k, f) for k in METRIC_KEYS} for f in FPS_BUCKETS}
 
-    # 4. reference distributions (simulated 240 fps, detected events)
+    # 4. reference distributions (simulated video, detected events), one set per frame rate: fast movements read
+    # lower at 30-60 fps, so a clip is ranked among pitches seen at its own rate. 240 fps is the headline set.
     ref = detected_by_fps[240]
     info = pd.DataFrame({t.session_pitch: {"velo": t.pitch_speed_mph, "level": t.playing_level,
                                            "user": t.user, "height_m": t.height_m, "mass_kg": t.mass_kg}
                          for t in trials}).T
-    distributions: dict[str, dict] = {}
-    for key in METRIC_KEYS:
-        v = ref[key].dropna()
-        if v.empty:
-            continue
+
+    def distribution(v: pd.Series) -> dict:
         d = {"n": int(v.size), "mean": float(v.mean()), "sd": float(v.std()),
              "percentiles": {str(p): float(np.percentile(v, p)) for p in PCTS},
              "values": [round(float(x), 3) for x in np.sort(v.to_numpy())],
              "by_velocity": {}, "by_level": {}}
+        velo = info.loc[v.index, "velo"].astype(float)
         for lo, hi in VELO_BANDS:
-            sel = v[(info.loc[v.index, "velo"].astype(float) >= lo) & (info.loc[v.index, "velo"].astype(float) < hi)]
+            sel = v[(velo >= lo) & (velo < hi)]
             if sel.size >= 10:
                 d["by_velocity"][f"{lo}-{hi}"] = {"n": int(sel.size),
                                                   **{str(p): float(np.percentile(sel, p)) for p in (25, 50, 75)}}
@@ -316,29 +361,31 @@ def main() -> int:
             sel = v[info.loc[v.index, "level"] == lev]
             if sel.size >= 10:
                 d["by_level"][lev] = {"n": int(sel.size), **{str(p): float(np.percentile(sel, p)) for p in (25, 50, 75)}}
-        distributions[key] = d
+        return d
+
+    distributions_by_fps = {str(f): {k: distribution(df[k].dropna()) for k in METRIC_KEYS if df[k].notna().sum() >= 30}
+                            for f, df in detected_by_fps.items()}
+    distributions = distributions_by_fps.pop("240")
     # per-velocity-band correlation of each metric with pitch speed (what separates harder throwers)
     velo_corr = {k: pearson(ref[k].to_numpy(), info.loc[ref.index, "velo"].astype(float).to_numpy())
                  for k in METRIC_KEYS}
 
     # 5. models on simulated features
     train_rows = []
-    for tr in trials:
-        tgt = {"pitch_speed_mph": tr.pitch_speed_mph, "elbow_varus_moment": tr.poi.get("elbow_varus_moment", np.nan)}
-        for fps, noise in TRAIN_CONFIGS:
-            realistic = fps == 240 and noise == NOMINAL_NOISE
-            heading = realistic or rng.random() > MASK_HEADING_P
-            view = "side" if realistic or rng.random() > BEHIND_VIEW_P else "behind"
-            if realistic:
-                m = sims240[tr.session_pitch]
-            else:
-                m = simulate_video(tr, fps, noise, rng, heading_known=heading, view=view, dropout_p=arm_dropout_p(fps))
-            row_calib = calib_for_view(calib, view)
-            met, _, _ = detected_metrics(tr, m, row_calib, ratio)
+    for c, (fps, noise) in enumerate(TRAIN_CONFIGS):
+        realistic = fps == 240 and noise == NOMINAL_NOISE
+        headings = [bool(realistic or rng.random() > MASK_HEADING_P) for _ in trials]
+        views = ["side" if realistic or rng.random() > BEHIND_VIEW_P else "behind" for _ in trials]
+        sims = list(sims240.values()) if realistic else simulate(
+            3000 + c, trials, fps, noise, heading_known=headings, view=views, dropout_p=arm_dropout_p(fps))
+        for tr, m, view in zip(trials, sims, views):
+            met, _, _ = detected_metrics(tr, m, calib_for_view(calib, view), ratio)
             train_rows.append({**{k: (np.nan if met[k] is None else met[k]) for k in FEATURES},
-                               "height_m": tr.height_m, "mass_kg": tr.mass_kg, **tgt, "user": tr.user,
+                               "height_m": tr.height_m, "mass_kg": tr.mass_kg, "pitch_speed_mph": tr.pitch_speed_mph,
+                               "elbow_varus_moment": tr.poi.get("elbow_varus_moment", np.nan), "user": tr.user,
                                "session_pitch": tr.session_pitch, "fps": fps, "noise": noise, "view": view,
                                "realistic": realistic})
+    pool.shutdown()
     train_df = pd.DataFrame(train_rows)
     models, model_summary = train(train_df, train_df["realistic"].to_numpy())
     for k, v in model_summary.items():
@@ -371,12 +418,14 @@ def main() -> int:
         "ratings": ratings,
         "event_error": event_error,
         "distributions": distributions,
+        "distributions_by_fps": distributions_by_fps,
         "velocity_correlation": velo_corr,
         "models": model_summary,
         "model_features": FEATURES, "body_features": BODY_FEATURES, "targets": TARGETS,
     }
     (REFERENCE_DIR / "reference.json").write_text(
         json.dumps(_finite(bundle), indent=1, allow_nan=False, default=_json_default), encoding="utf-8")
+    motion_prior(trials).save(REFERENCE_DIR / PRIOR_FILE)
     joblib.dump(models, REFERENCE_DIR / "models.joblib")
     out = ref.join(info)
     out.index.name = "session_pitch"

@@ -1,5 +1,8 @@
-import { bulletStrip, divergingBars, fmtNum, lineChart } from "./charts.js";
+import { bulletStrip, divergingBars, fmtNum, lineChart, seriesCsv } from "./charts.js";
 import { renderMarkdown } from "./markdown.js";
+import { CAPTURE_HELP, bodyFields, checkTrim, checkTyped, inRange, outdatedNotice, overlayLegend, reconstructedText, rerunPanel } from "./forms.js";
+import { drillsBlock } from "./drills.js";
+import { autoTour, replayTour } from "./tour.js";
 import { flightViews } from "./flight.js";
 import { swingViews } from "./swing.js";
 
@@ -73,6 +76,7 @@ function statusCell(m) {
   if (["queued", "running", "uploading"].includes(m.status)) {
     return el("div", {}, s, el("div", { class: "progress", style: "margin-top:4px" }, el("span", { style: `width:${Math.round((m.progress || 0) * 100)}%` })));
   }
+  if (m.outdated) return el("div", {}, s, " ", el("span", { class: "small muted", text: "older version" }));
   return s;
 }
 
@@ -98,10 +102,13 @@ function stackTable(table, main = 0, wide = []) {
 
 // who set an event: amber when a person did (edited, set by hand), cool when the analysis did
 function sourceChip(source) {
-  if (!source) return el("span", { class: "small muted", text: "missing" });
+  if (!source || source === "missing") return el("span", { class: "small muted", text: "missing" });
   const person = source === "edited" || source === "manual";
   return el("span", { class: `chip ${person ? "person" : "instrument"}`, text: source === "manual" ? "set by you" : source });
 }
+
+// marks an element for the tour (tour.js)
+function tagged(node, name) { node.dataset.tour = name; return node; }
 
 function setNav(name) {
   document.querySelectorAll("[data-nav]").forEach(a => a.classList.toggle("active", a.dataset.nav === name));
@@ -113,7 +120,7 @@ const flights = () => (flightView ??= flightViews({ el, api, section, errorBox, 
   uploadXHR, radioGroup, onTeardown: fn => teardown.push(fn), $view }));
 let swingView = null;
 const swings = () => (swingView ??= swingViews({ el, api, section, errorBox, badge, statusCell, stackTable, fmtDate, fmtNum,
-  fmtVal, fmtRange, ordinal, uploadXHR, radioGroup, onTeardown: fn => teardown.push(fn), getHealth: () => health, sourceChip, $view }));
+  fmtVal, fmtRange, ordinal, uploadXHR, radioGroup, onTeardown: fn => teardown.push(fn), getHealth: () => health, sourceChip, reload: route, $view }));
 
 async function route() {
   teardown.forEach(f => { try { f(); } catch { /* ignore */ } });
@@ -136,17 +143,18 @@ async function route() {
     $view.replaceChildren(errorBox(e.message));
   }
   $view.focus({ preventScroll: true });
+  autoTour(el);
 }
 
 async function loadHealth() {
   const box = document.getElementById("health");
   try {
     health = await api("/api/health");
-    const chip = (ok, yes, no) => el("span", { class: ok ? null : "off", text: ok ? yes : no });
+    const chip = (ok, yes, no, cls = "off") => el("span", { class: ok ? null : cls, text: ok ? yes : no });
     box.replaceChildren(
       chip(health.reference.ok, "Pitching reference ready", "Pitching reference missing"),
       health.swing_reference ? chip(health.swing_reference.ok, "Hitting reference ready", "Hitting reference missing") : null,
-      chip(health.llm.configured, `Claude reports: ${health.llm.model}`, "Claude reports off"));
+      chip(health.llm.configured, `Claude reports: ${health.llm.model}`, "Claude reports off", "off optional"));
   } catch (e) {
     box.textContent = `Server unreachable: ${e.message}`;
   }
@@ -227,8 +235,7 @@ async function viewNew() {
   });
 
   const num = (name, attrs = {}) => el("input", { type: "number", name, step: "any", ...attrs });
-  const heightUnit = el("select", { name: "height_unit" }, el("option", { value: "in", text: "in" }), el("option", { value: "cm", text: "cm" }));
-  const weightUnit = el("select", { name: "weight_unit" }, el("option", { value: "lb", text: "lb" }), el("option", { value: "kg", text: "kg" }));
+  const body = bodyFields(el);
   const status = el("div", { class: "small muted", role: "status" });
   const bar = el("div", { class: "progress", hidden: true }, el("span", { style: "width:0%" }));
   const submit = el("button", { type: "submit", text: "Upload and analyse" });
@@ -240,16 +247,16 @@ async function viewNew() {
     el("label", { class: "f", text: "Throwing hand" }), radioGroup("throws", [["auto", "Detect"], ["R", "Right"], ["L", "Left"]], "auto"),
     el("label", { class: "f", text: "Camera position" }),
     radioGroup("alignment", [["square", "Square to the mound-home line (side-on or straight behind)"], ["angled", "Angled / not sure"]], "square"),
-    el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row" }, num("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
-    el("div", { class: "help", text: "Leave empty unless the clip is a slow-motion export that plays slowed down; then enter the rate it was filmed at (e.g. 240)." }),
+    el("label", { class: "f", text: "Capture frame rate" }), el("div", { class: "row", "data-tour": "capture" }, num("capture_fps", { min: 15, max: 2000, placeholder: "from file" }), el("span", { class: "muted small", text: "fps" })),
+    el("div", { class: "help", text: CAPTURE_HELP }),
     el("label", { class: "f", text: "Trim (seconds)" }), el("div", { class: "row" }, num("trim_start_s", { min: 0, placeholder: "start" }), "to", num("trim_end_s", { min: 0, placeholder: "end" })),
     el("div", { class: "help", text: "Optional. Keep about 1 s before leg lift to 0.5 s after release." }),
     el("label", { class: "f", text: "Pose model" }),
     el("select", { name: "model" }, el("option", { value: "full", text: "Full (default)" }),
       el("option", { value: "heavy", text: "Heavy - most accurate, about 2x slower" }), el("option", { value: "lite", text: "Lite - fastest, least accurate" })),
     el("div", { class: "sep", text: "Pitcher (optional - enables the velocity and elbow-torque estimates)" }),
-    el("label", { class: "f", text: "Height" }), el("div", { class: "row" }, num("height", { min: 40, max: 240 }), heightUnit),
-    el("label", { class: "f", text: "Weight" }), el("div", { class: "row" }, num("weight", { min: 30, max: 440 }), weightUnit),
+    el("label", { class: "f", text: "Height" }), tagged(body.height, "body"),
+    el("label", { class: "f", text: "Weight" }), body.weight,
     el("label", { class: "f", text: "Radar velocity" }), el("div", { class: "row" }, num("velocity_mph", { min: 30, max: 110 }), el("span", { class: "muted small", text: "mph (used to pick the comparison group)" })),
     el("label", { class: "f", text: "Level" }), el("select", { name: "level" }, LEVELS.map(([v, t]) => el("option", { value: v, text: t }))),
     el("div", {}), el("div", { class: "row" }, submit, bar, status));
@@ -258,16 +265,21 @@ async function viewNew() {
     e.preventDefault();
     if (!file.files.length) { status.textContent = "Choose a video first."; return; }
     const fd0 = new FormData(form);
+    let size;
+    try {                          // before the upload: the server's own check comes only after it
+      checkTyped(form);
+      inRange(fd0.get("capture_fps"), 15, 2000, "Capture frame rate", "fps");
+      checkTrim(fd0.get("trim_start_s"), fd0.get("trim_end_s"));
+      size = body.read();
+      inRange(fd0.get("velocity_mph"), 30, 110, "Radar velocity", "mph");
+    } catch (err) { status.textContent = err.message; return; }
     const fd = new FormData();
     fd.append("file", file.files[0]);
     for (const k of ["label", "throws", "alignment", "capture_fps", "trim_start_s", "trim_end_s", "model", "velocity_mph", "level"]) {
       const v = fd0.get(k);
       if (v !== null && v !== "") fd.append(k, v);
     }
-    const h = parseFloat(fd0.get("height"));
-    if (isFinite(h)) fd.append("height_cm", String(fd0.get("height_unit") === "in" ? h * 2.54 : h));
-    const w = parseFloat(fd0.get("weight"));
-    if (isFinite(w)) fd.append("weight_kg", String(fd0.get("weight_unit") === "lb" ? w * 0.45359237 : w));
+    for (const [k, v] of Object.entries(size)) if (v !== null) fd.append(k, String(v));
     submit.disabled = true;
     bar.hidden = false;
     status.textContent = "Uploading…";
@@ -312,7 +324,7 @@ async function viewAnalysis(id) {
     if (!document.body.contains(root)) return;
   }
   if (data.meta.status === "failed") return renderFailed(root, data.meta);
-  renderDone(root, data.meta, data.result);
+  renderDone(root, data.meta, data.result, !!data.outdated);
 }
 
 function headRow(meta, extra) {
@@ -334,19 +346,29 @@ function renderProgress(root, meta) {
     el("p", { class: "small muted", text: "Pose estimation runs on the CPU, at roughly 20-40 frames per second for the Full model. You can leave this page; the analysis keeps running." })));
 }
 
+function rerunOptions(meta, r) {
+  return { meta, url: "/api/analyses", onStarted: route,
+    side: { name: "throws", label: "Throwing hand", options: [["auto", "Detect"], ["R", "Right"], ["L", "Left"]] },
+    discards: !!r && (!!r.llm_report || Object.values(r.events).some(e => e?.source === "manual")) };
+}
+
 function renderFailed(root, meta) {
   root.replaceChildren(headRow(meta), errorBox(meta.error || "The analysis failed.",
     el("p", { class: "small", style: "margin-top:8px" }, "Check the filming checklist on the ", el("a", { href: "#/new", text: "upload page" }),
-      ": the whole body must be visible, one pitch per clip, ideally 120-240 fps.")));
+      ": the whole body must be visible, one pitch per clip, ideally 120-240 fps.")),
+    el("section", { class: "block" }, rerunPanel({ el, api, radioGroup }, { ...rerunOptions(meta), open: true })));
 }
 
-function renderDone(root, meta, r) {
+function renderDone(root, meta, r, outdated) {
   const destroyers = [];
   teardown.push(() => destroyers.forEach(d => d()));
   const id = meta.id;
+  const again = rerunOptions(meta, r);
   const fpsEff = r.video.fps_effective;
   const brSample = r.events.br.sample;
   const msOf = k => (r.timeline_ms && r.timeline_ms[k] !== undefined) ? r.timeline_ms[k] : ((k - brSample) / fpsEff) * 1000;
+
+  const goTo = e => { seek(r.events[e].sample); video.scrollIntoView({ block: "center" }); };
 
   // ---- video + events
   const video = el("video", { src: `/api/analyses/${id}/overlay.mp4`, controls: true, playsInline: true, muted: true, preload: "auto" });
@@ -413,7 +435,7 @@ function renderDone(root, meta, r) {
       const out = await api(`/api/analyses/${id}/events`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       destroyers.forEach(d => d());
       destroyers.length = 0;
-      renderDone(root, out.meta, out.result);
+      renderDone(root, out.meta, out.result, !!out.outdated);
     } catch (e) {
       evStatus.textContent = e.message;
       recompute.disabled = false;
@@ -421,12 +443,12 @@ function renderDone(root, meta, r) {
   });
   renderEvents();
 
-  const eventsBlock = el("div", {},
+  const eventsBlock = el("div", { "data-tour": "events" },
     stackTable(el("table", { class: "events-table" }, el("thead", {}, el("tr", {}, ["Event", "Frame", "From release", "Source", ""].map(h => el("th", { text: h })))), evBody), 0, [4]),
     el("div", { class: "row", style: "display:flex;gap:10px;align-items:center;margin-top:8px" }, recompute,
       el("button", { class: "secondary", text: "Reset", onclick: () => { for (const k of Object.keys(edits)) edits[k] = r.events[k] ? r.events[k].sample : null; renderEvents(); } }),
       evStatus),
-    el("p", { class: "small muted", style: "margin-top:6px", text: "If an event is off, step to the right frame (keys , and .) and use “Set to current frame”. Metrics recompute in a few seconds without re-running pose estimation." }));
+    el("p", { class: "small muted", style: "margin-top:6px", text: "If an event is off, step to the right frame (keys , and .) and use “Set to current frame”. Events you set stay; the others are found again around them. Metrics recompute in a few seconds without re-running pose estimation." }));
 
   // ---- tiles
   const tiles = el("div", { class: "tiles" });
@@ -448,7 +470,7 @@ function renderDone(root, meta, r) {
     el("div", { class: "sub", text: `${r.quality.camera_view} view, ${r.athlete.throws === "R" ? "right" : "left"}-handed, ${r.video.width}×${r.video.height}` })));
 
   const warnings = r.quality.warnings || [];
-  const warnBlock = warnings.length ? el("div", { style: "margin-top:4px" }, el("h3", { text: `Data-quality warnings (${warnings.length})`, style: "margin-bottom:4px" }),
+  const warnBlock = warnings.length ? el("div", { style: "margin-top:4px", "data-tour": "warnings" }, el("h3", { text: `Data-quality warnings (${warnings.length})`, style: "margin-bottom:4px" }),
     el("ul", { class: "warnings" }, warnings.map(w => el("li", { text: w })))) : el("p", { class: "small muted", text: "No data-quality warnings." });
 
   // ---- key frames
@@ -469,18 +491,22 @@ function renderDone(root, meta, r) {
 
   // ---- charts
   const s = r.series;
+  const armSeen = s.arm_measured;          // absent in results from before 0.2
+  const hipsSeen = s.hips_measured, shouldersSeen = s.shoulders_measured;
+  const trunkSeen = hipsSeen && shouldersSeen ? hipsSeen.map((v, i) => v && shouldersSeen[i]) : null;
+  const seenFor = { shoulder_er: armSeen, hip_shoulder_sep: trunkSeen, trunk_flexion: trunkSeen };
   const events = ["pkh", "fp", "mer", "br"].filter(k => r.events[k]).map(k => ({ label: EVENT_SHORT[k], x: r.events[k].ms_from_release }));
   const pick = i => seek(s.sample[i]);
   const seq = lineChart({ title: "Kinematic sequence", x: s.t_ms, xUnit: "ms", xLabel: "ms from release", yUnit: "deg/s", height: 280, peakLabels: true, events, onPick: pick,
-    series: [{ name: "Pelvis rotation", values: s.pelvis_rot_velo, color: "var(--s1)" },
-             { name: "Torso rotation", values: s.torso_rot_velo, color: "var(--s2)" },
-             { name: "Elbow extension", values: s.elbow_ext_velo, color: "var(--s3)" }] });
+    series: [{ name: "Pelvis rotation", values: s.pelvis_rot_velo, color: "var(--s1)", measured: hipsSeen },
+             { name: "Torso rotation", values: s.torso_rot_velo, color: "var(--s2)", measured: shouldersSeen },
+             { name: "Elbow extension", values: s.elbow_ext_velo, color: "var(--s3)", measured: armSeen }] });
   charts.push(seq);
   const multiples = el("div", { class: "multiples" });
   for (const [key, title] of [["hip_shoulder_sep", "Hip-shoulder separation"], ["lead_knee_flexion", "Lead knee flexion"],
                               ["trunk_flexion", "Trunk forward tilt"], ["shoulder_er", "Shoulder external rotation"]]) {
     const c = lineChart({ title, x: s.t_ms, xUnit: "ms", yUnit: "deg", height: 180, events, onPick: pick,
-      series: [{ name: title, values: s[key], color: "var(--s1)" }], decimals: 0 });
+      series: [{ name: title, values: s[key], color: "var(--s1)", measured: seenFor[key] || null }], decimals: 0 });
     charts.push(c);
     multiples.append(el("div", {}, el("h3", { text: title }), c.node));
   }
@@ -498,24 +524,35 @@ function renderDone(root, meta, r) {
 
   root.replaceChildren(
     headRow(meta),
+    ...(outdated ? [outdatedNotice({ el, api, radioGroup }, again)] : []),       // the DOM would print a null
     el("div", { class: "top-grid" },
-      el("section", { class: "block player" }, video, controls, el("div", { style: "margin-top:14px" }, eventsBlock)),
+      el("section", { class: "block player", "data-tour": "player" }, video, controls, overlayLegend(el, r.quality.tracking), el("div", { style: "margin-top:14px" }, eventsBlock)),
       el("section", { class: "block" }, tiles, warnBlock)),
     section("Key positions", "click a frame to jump the video there", kf),
-    metricsBlock,
+    tagged(metricsBlock, "metrics"),
     section("Kinematic sequence", "click the chart to move the video", seq.node,
-      el("p", { class: "small muted", style: "margin-top:6px", text: "Peaks should go pelvis → torso → elbow. Torso speed and elbow extension are rated low confidence on video; read them for timing, not magnitude." })),
-    section("Joint angles", null, multiples, el("div", { style: "margin-top:10px" }, csv)),
+      el("p", { class: "small muted", style: "margin-top:6px", text: "Peaks should go pelvis → torso → elbow. Torso speed and elbow extension are rated low confidence on video; read them for timing, not magnitude." }),
+      scaleNote()),
+    section("Joint angles", null, multiples, scaleNote(), el("div", { style: "margin-top:10px" }, csv)),
     modelBlock,
     coach,
-    details);
+    drillsBlock({ el, section, fmtVal, fmtRange, ordinal }, r.drills, goTo) || "",
+    details,
+    el("section", { class: "block" }, rerunPanel({ el, api, radioGroup }, again)));
   update();
 }
 
+// The table is mapped to Driveline's scale, the curves are not: without a word the two seem to contradict each other.
+function scaleNote() {
+  return el("p", { class: "small muted", style: "margin-top:6px",
+    text: "Curves, peak labels and the CSV are the raw joint angles and speeds from the video. The metrics table puts most of them on Driveline's lab scale, so the same moment can read differently there; point at a table value to see its raw number." });
+}
+
 function metricsTable(metrics, band) {
+  const level = metrics.find(m => m.level)?.level;      // a column only when the reference has that level
   const tb = el("tbody");
   for (const g of GROUPS) {
-    tb.append(el("tr", { class: "group-row" }, el("td", { colspan: band ? 7 : 6, text: g })));
+    tb.append(el("tr", { class: "group-row" }, el("td", { colspan: 6 + !!band + !!level, text: g })));
     for (const m of metrics.filter(x => x.group === g)) {
       const na = m.value === null;
       const t = m.typical;
@@ -530,15 +567,17 @@ function metricsTable(metrics, band) {
         el("td", { class: "num", text: m.percentile === null ? "–" : ordinal(m.percentile) }),
       ];
       if (band) cells.push(el("td", { class: "num", text: m.band ? fmtVal(m.band["50"], m.unit, m.decimals) : "–" }));
+      if (level) cells.push(el("td", { class: "num", title: m.level ? `${m.level.n} Driveline pitches at this level; middle half ${fmtRange(m.level["25"], m.level["75"], m.unit, m.decimals)}` : null, text: m.level ? fmtVal(m.level["50"], m.unit, m.decimals) : "–" }));
       cells.push(el("td", {}, na ? null : badge(m.rating)));
       tb.append(el("tr", { class: na ? "na" : null }, cells));
     }
   }
-  const heads = ["Metric", "You", "Typical (25th-75th)", "Distribution", "Percentile"];
-  if (band) heads.push(`Median, ${band.band ? bandLabel(band.band) : "band"}`);
-  heads.push("Confidence");
+  const heads = [["Metric"], ["You", "num"], ["Typical (25th-75th)", "num"], ["Distribution"], ["Percentile", "num"]];
+  if (band) heads.push([`Median, ${band.band ? bandLabel(band.band) : "band"}`, "num"]);
+  if (level) heads.push([`Median, ${(LEVELS.find(([v]) => v === level.level) || [])[1] || level.level}`, "num"]);
+  heads.push(["Confidence"]);
   return el("div", { class: "table-wrap" }, stackTable(el("table", { class: "metrics-table" },
-    el("thead", {}, el("tr", {}, heads.map((h, i) => el("th", { class: i === 1 || i === 2 || i === 4 || (band && i === 5) ? "num" : null, text: h })))), tb), 0, [3]),
+    el("thead", {}, el("tr", {}, heads.map(([text, c]) => el("th", { class: c || null, text })))), tb), 0, [3]),
     el("p", { class: "small muted", style: "margin-top:8px" },
       "Distribution: light bar = 10th-90th percentile, dark bar = 25th-75th, tick = median, dot = this pitch. ",
       "± is the typical measurement error in simulation. Confidence combines how well the definition matches Driveline's lab metric and how well it survives video noise at this frame rate; real footage is usually noisier than the simulation."));
@@ -595,7 +634,7 @@ function coachingBlock(id, r) {
       el("button", { class: `ghost ${mode === "claude" ? "active" : ""}`, text: "Claude report", disabled: !r.llm_report, onclick: () => { mode = "claude"; show(); } }));
     if (mode === "claude" && r.llm_report) {
       reportBox.replaceChildren(renderMarkdown(r.llm_report.text), el("p", { class: "small muted",
-        text: `Written by ${r.llm_report.model} on ${fmtDate(r.llm_report.generated_utc)}${r.llm_report.stale ? " - before the events were edited; rewrite it to use the new numbers" : ""}${r.llm_report.truncated ? " (cut off at the length limit)" : ""}.` }));
+        text: `Written by ${r.llm_report.model} on ${fmtDate(r.llm_report.generated_utc)}${r.llm_report.stale ? " - before the numbers were recomputed; rewrite it to use the new numbers" : ""}${r.llm_report.truncated ? " (cut off at the length limit)" : ""}.` }));
     } else {
       reportBox.replaceChildren(renderMarkdown(r.report?.text || ""));
     }
@@ -632,6 +671,7 @@ function qualityDetails(r) {
     ["Key-joint visibility around the pitch", pct(q.key_joint_visibility_window)],
     ["Left/right swaps repaired", `legs ${q.swaps_repaired.legs}, arms ${q.swaps_repaired.arms}`],
     ["Throwing-arm frames bridged around the pitch", q.arm_untracked_frames_window === undefined ? "–" : `${q.arm_untracked_frames_window} (blurred or untracked; arm metrics there are not reported)`],
+    ["Limbs reconstructed around the pitch", reconstructedText(q.tracking) ?? "–"],
     ["Camera view", `${q.camera_view}${q.heading_known ? ", squared to home" : ", angled"}`],
     ["Throwing hand", `${r.athlete.throws}${r.athlete.throws_detected_in_video !== r.athlete.throws ? ` (video shows ${r.athlete.throws_detected_in_video})` : ""}`],
     ["Processing time", r.processing_s ? `${r.processing_s} s` : "–"],
@@ -645,9 +685,7 @@ function qualityDetails(r) {
 
 function downloadCsv(s, r, meta) {
   // frame numbers match the page (counted from 1, same as the video readout and the event table)
-  const keys = Object.keys(s).filter(k => k !== "sample" && k !== "t_ms");
-  const lines = [["frame", "t_ms", ...keys].join(",")];
-  for (let i = 0; i < s.t_ms.length; i++) lines.push([s.sample[i] + 1, s.t_ms[i], ...keys.map(k => s[k][i] ?? "")].join(","));
+  const lines = seriesCsv(s, "arm_measured");
   lines.push("");
   lines.push("event,frame,ms_from_release,source");
   for (const [k, v] of Object.entries(r.events)) if (v) lines.push([k, v.sample + 1, v.ms_from_release.toFixed(1), v.source].join(","));
@@ -715,4 +753,5 @@ async function viewReference() {
 
 // ------------------------------------------------------------------ boot
 window.addEventListener("hashchange", route);
+document.getElementById("tour").addEventListener("click", () => replayTour(el));
 loadHealth().finally(route);

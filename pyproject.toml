@@ -1,6 +1,6 @@
 [project]
 name = "pitching-analyzer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pitching mechanics, pitch tracking and swing mechanics from phone video, calibrated against the Driveline OpenBiomechanics datasets"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     "pandas>=2.2",
     "scikit-learn>=1.5",
     "joblib>=1.4",
+    "threadpoolctl>=3.0",
     "imageio-ffmpeg>=0.5",
     "anthropic>=2.0",
 ]

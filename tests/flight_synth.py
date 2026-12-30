@@ -9,6 +9,7 @@ spin tests do not grade the estimator on its own template.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -181,31 +182,52 @@ def field_background(cam: Camera, distance_ft: float, mound_in: float, seed: int
                   [[xa, ya], [xa + sx * lw, ya], [xa + sx * lw, yb], [xa, yb]], [[xb - sx * lw, ya], [xb, ya], [xb, yb], [xb - sx * lw, yb]]):
             _fill_exact(img, cam, np.column_stack([np.array(q), np.zeros(4)]), (222, 222, 222))
     _fill_exact(img, cam, plate_points(), (238, 238, 238))
-    # rubber: front face and top face of a 24 x 6 in slab standing 1.5 in out of the mound
+    # rubber: top face and the face turned to the camera of a 24 x 6 in slab standing 1.5 in out of the mound
     rb = rubber_points(distance_ft, mound_in)
     top = np.vstack([rb, rb[::-1] + [0.0, 6 * IN, 0.0]])
-    front = np.vstack([rb, rb[::-1] - [0.0, 0.0, 1.5 * IN]])
+    edge = rb if cam.center[1] < rb[0, 1] else rb + [0.0, 6 * IN, 0.0]
+    front = np.vstack([edge, edge[::-1] - [0.0, 0.0, 1.5 * IN]])
     for poly, col in ((front, (205, 205, 205)), (top, (242, 242, 242))):
         _fill_exact(img, cam, poly, col)
     return img
 
 
+def polygon_coverage(uv: np.ndarray, x0: int, y0: int, w: int, h: int, sub: int = 16) -> np.ndarray:
+    """(h, w) share of each pixel covered by a convex image polygon: exact along the rows, `sub` lines per pixel
+    down them. (OpenCV's fillConvexPoly also paints the pixels its boundary touches, which made a plate that
+    is 3 px tall 7% too large.)"""
+    ys = y0 + (np.arange(h * sub) + 0.5) / sub
+    xl, xr = np.full(len(ys), np.inf), np.full(len(ys), -np.inf)
+    for a, b in zip(uv, np.roll(uv, -1, axis=0)):
+        if abs(b[1] - a[1]) < 1e-12:
+            continue
+        t = (ys - a[1]) / (b[1] - a[1])
+        k = (t >= 0) & (t <= 1)
+        x = a[0] + t[k] * (b[0] - a[0])
+        xl[k], xr[k] = np.minimum(xl[k], x), np.maximum(xr[k], x)
+    left = np.arange(x0, x0 + w)
+    out = np.zeros((h, w), np.float32)
+    for r in range(h):
+        k = slice(r * sub, (r + 1) * sub)
+        ok = xr[k] > xl[k]
+        if ok.any():
+            lo, hi = xl[k][ok][:, None], xr[k][ok][:, None]
+            out[r] = np.clip(np.minimum(hi, left + 1) - np.maximum(lo, left), 0, 1).sum(axis=0) / sub
+    return out
+
+
 def _fill_exact(img: np.ndarray, cam: Camera, poly3d: np.ndarray, colour) -> None:
-    """Blend a projected convex polygon into img with exact (8x supersampled) pixel coverage."""
+    """Blend a projected convex polygon into img with its exact pixel coverage."""
     uv, z = cam.project(poly3d)
     if np.any(z <= 0):
         return
-    s = 8
-    lo = np.maximum(np.floor(uv.min(axis=0)).astype(int) - 2, 0)
-    hi = np.minimum(np.ceil(uv.max(axis=0)).astype(int) + 2, [img.shape[1], img.shape[0]])
+    lo = np.maximum(np.floor(uv.min(axis=0)).astype(int) - 1, 0)
+    hi = np.minimum(np.ceil(uv.max(axis=0)).astype(int) + 1, [img.shape[1], img.shape[0]])
     if np.any(hi <= lo):
         return
-    m = np.zeros(((hi[1] - lo[1]) * s, (hi[0] - lo[0]) * s), np.uint8)
-    pts = np.round(((uv - lo) * s - 0.5) * 16).astype(np.int32)
-    cv2.fillConvexPoly(m, cv2.convexHull(pts), 255, lineType=cv2.LINE_8, shift=4)
-    cov = cv2.resize(m, (hi[0] - lo[0], hi[1] - lo[1]), interpolation=cv2.INTER_AREA).astype(np.float32)[..., None] / 255
+    cov = polygon_coverage(uv, lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1])[..., None]
     roi = img[lo[1]:hi[1], lo[0]:hi[0]].astype(np.float32)
-    img[lo[1]:hi[1], lo[0]:hi[0]] = np.clip(roi * (1 - cov) + np.array(colour, np.float32) * cov, 0, 255).astype(np.uint8)
+    img[lo[1]:hi[1], lo[0]:hi[0]] = np.clip(roi * (1 - cov) + np.array(colour, np.float32) * cov + 0.5, 0, 255).astype(np.uint8)
 
 
 def _draw_capsule(img, cam: Camera, a, b, radius_m, colour):
@@ -233,6 +255,8 @@ class Scene:
     light: np.ndarray | None = None  # world direction toward the sun; default high behind the camera
     lead_empty_s: float = 0.0        # empty field (no pitcher, no ball) before t_start, as before he steps on
     catch_y: float | None = None     # m: the ball disappears into the catcher's glove here (None: flies on)
+    seed: int = 1                    # turf texture and sensor noise
+    blur_px: float = 0.0             # softness of the picture (lens, focus, phone processing), Gaussian sigma
 
 
 @dataclass
@@ -259,13 +283,13 @@ def _hand(scene: Scene, t: float) -> np.ndarray:
 
 def render_clip(path: Path, scene: Scene, container_fps: float | None = None) -> Truth:
     cam, pitch = scene.cam, scene.pitch
-    bg = field_background(cam, scene.distance_ft, scene.mound_in)
+    bg = field_background(cam, scene.distance_ft, scene.mound_in, seed=scene.seed)
     t_plate = pitch.plate_time()
     t_end = scene.t_end if scene.t_end is not None else t_plate + 0.08
     t0 = scene.t_start - scene.lead_empty_s
     n = int(np.floor((t_end - t0) * scene.fps)) + 1
     times = t0 + np.arange(n) / scene.fps
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(6 + scene.seed)
     noise_bank = [rng.normal(0, scene.noise, (cam.height, cam.width, 3)).astype(np.float32) for _ in range(3)]
     if scene.light is None:                           # sun high behind the camera's left shoulder
         light = -cam.R[2] - 0.4 * cam.R[0] + np.array([0.0, 0.0, 1.6])
@@ -273,6 +297,7 @@ def render_clip(path: Path, scene: Scene, container_fps: float | None = None) ->
         light = np.asarray(scene.light, float)
     light = light / np.linalg.norm(light)
     side = -1.0 if scene.throws == "R" else 1.0
+    n_sub = int(np.clip(np.ceil(5 * scene.exposure_s * 1000), 5, 21))     # enough images of the ball to make a smear
     uv_true = np.full((n, 2), np.nan)
     d_true = np.full(n, np.nan)
     with H264Writer(path, (cam.width, cam.height), container_fps or scene.fps) as wr:
@@ -296,7 +321,7 @@ def render_clip(path: Path, scene: Scene, container_fps: float | None = None) ->
                 _draw_capsule(frame, cam, sh, _hand(scene, tk), 0.045, col)
                 img = frame
             # ball: in the hand before release, in flight after
-            sub = np.linspace(-0.5, 0.5, 5) * scene.exposure_s
+            sub = np.linspace(-0.5, 0.5, n_sub) * scene.exposure_s
             centres = []
             for ds in sub:
                 ts = tk + ds
@@ -356,6 +381,8 @@ def render_clip(path: Path, scene: Scene, container_fps: float | None = None) ->
                     uv_true[k] = uv[0]
                     rho = np.linalg.norm(P[0] - cam.center)
                     d_true[k] = 2 * cam.f * BALL_R * np.sqrt(rho) / z[0] ** 1.5
+            if scene.blur_px > 0:
+                img = cv2.GaussianBlur(img, (0, 0), scene.blur_px)
             shift = (int(rng.integers(cam.height)), int(rng.integers(cam.width)))
             img = img + np.roll(noise_bank[k % 3], shift, axis=(0, 1))
             wr.write(np.clip(img, 0, 255).astype(np.uint8))
@@ -366,19 +393,21 @@ def render_clip(path: Path, scene: Scene, container_fps: float | None = None) ->
 
 
 # ------------------------------------------------------------------------------------ standard setups
+@lru_cache(maxsize=None)              # the tests fly the same few pitches again and again
 def fastball(seed: int = 0, throws: str = "R") -> Pitch:
     side = -1.0 if throws == "R" else 1.0
     release = np.array([side * 0.55, (60.5 - 6.2) * FT, 1.80])
     # backspin with arm-side tilt (~1:00 from the pitcher's view) and some gyro
     axis = np.array([-1.0, side * 0.25, side * 0.45])
-    return simulate_pitch(release, 90.0, -1.6, side * -2.6, 2300.0, axis, seed=seed)
+    return simulate_pitch(release, 90.0, -1.6, side * -2.6, 2300.0, axis, dt=2e-4, seed=seed)
 
 
+@lru_cache(maxsize=None)
 def curveball(seed: int = 3, throws: str = "R") -> Pitch:
     side = -1.0 if throws == "R" else 1.0
     release = np.array([side * 0.55, (60.5 - 5.8) * FT, 1.85])
     axis = np.array([0.9, side * 0.3, side * -0.55])       # topspin with glove-side tilt
-    return simulate_pitch(release, 76.0, 2.2, side * -0.6, 2650.0, axis, seed=seed)
+    return simulate_pitch(release, 76.0, 2.2, side * -0.6, 2650.0, axis, dt=2e-4, seed=seed)
 
 
 def behind_plate_camera(size=(1920, 1080)) -> Camera:

@@ -22,10 +22,13 @@ from .geometry import FT, IN, Camera
 BALL_RADIUS = 1.45 * IN
 CORRIDOR_HALF_WIDTH = 1.7        # m either side of the mound-plate line
 CORRIDOR_TOP = 3.3               # m above the ground
-CORRIDOR_BACK = 1.5              # m behind the back tip of the plate (catcher, backstop net)
+CORRIDOR_BACK = 4.0              # m behind the back tip of the plate: past any catcher, so that a ball nobody catches
+                                 # is seen to fly on instead of ending its track where a glove could have been
 MIN_THRESHOLD = 9.0              # grey levels
 NOISE_K = 5.0                    # threshold in robust noise SDs
-MAX_CANDIDATES = 40              # per frame, strongest first
+MAX_CANDIDATES = 40              # per frame, strongest first...
+STATIC_SHARE = 0.4               # ...after dropping, in crowded frames, blobs seen on the same pixel in this share of the
+STATIC_PX = 1.0                  # clip (the outline a pitcher leaves who stood in the background picture)
 
 # candidate columns
 # U, V, D: the measured centre and diameter when REFINED (else the thresholded blob's; D then runs large),
@@ -40,6 +43,7 @@ class FrameCandidates:
     t: float                     # seconds (capture time)
     cands: np.ndarray            # (n, NCOL)
     gain: float = 1.0            # brightness correction applied (flicker / exposure)
+    keep: np.ndarray | None = None   # working mask of _cap_candidates
 
 
 def frame_times(path: Path, start_s: float | None, end_s: float | None,
@@ -75,10 +79,12 @@ def compute_background(path: Path, frame_count: int, start_s: float | None = Non
 class Corridor:
     """The 3D box a pitch travels through and its image footprint."""
 
-    def __init__(self, camera: Camera, distance_ft: float):
+    def __init__(self, camera: Camera, distance_ft: float, catch_ft: float | None = None):
+        """catch_ft: measured distance of the glove or net behind the plate, if it is farther than usual."""
         self.camera = camera
         y1 = distance_ft * FT + 0.6
-        self.lo = np.array([-CORRIDOR_HALF_WIDTH, -CORRIDOR_BACK, 0.0])
+        self.back = max(CORRIDOR_BACK, (catch_ft or 0.0) * FT + 0.6)
+        self.lo = np.array([-CORRIDOR_HALF_WIDTH, -self.back, 0.0])
         self.hi = np.array([CORRIDOR_HALF_WIDTH, y1, CORRIDOR_TOP])
         g = [np.linspace(self.lo[k], self.hi[k], n) for k, n in enumerate((9, 60, 9))]
         X, Y, Z = np.meshgrid(*g, indexing="ij")
@@ -124,6 +130,36 @@ def _robust_sigma(x: np.ndarray) -> float:
     return float(1.4826 * np.median(np.abs(x - med)))
 
 
+def brightness_gain(img: np.ndarray, bg: np.ndarray) -> float:
+    """Factor that brings the sampled pixels (N, 3) of a frame to the background's brightness (LED flicker,
+    auto exposure): the median of the pixels' own ratios, which people covering part of them cannot move. (The
+    ratio of the two median levels jumps between sky, grass and dirt when they do.)"""
+    s, b = img.astype(np.float32).mean(axis=1), bg.astype(np.float32).mean(axis=1)
+    k = b > 20
+    if k.sum() <= 100:
+        return 1.0
+    r = float(np.median(s[k] / b[k]))
+    return 1.0 / r if r > 0.05 else 1.0
+
+
+def _cap_candidates(frames: list[FrameCandidates]) -> None:
+    """At most MAX_CANDIDATES per frame. Motionless blobs go first: the ball never stays on one pixel."""
+    crowded = [f for f in frames if len(f.cands) > MAX_CANDIDATES]
+    if not crowded:
+        return
+    look = frames[:: max(1, len(frames) // 40)]
+    for f in crowded:
+        seen = np.zeros(len(f.cands))
+        for o in look:
+            if len(o.cands):
+                seen += np.hypot(f.cands[:, U, None] - o.cands[:, U], f.cands[:, V, None] - o.cands[:, V]).min(axis=1) <= STATIC_PX
+        f.keep = seen < STATIC_SHARE * len(look)
+    for f in crowded:
+        c = f.cands[f.keep]
+        f.cands = c[np.argsort(-c[:, PEAK] * np.sqrt(c[:, AREA]))[:MAX_CANDIDATES]]
+        f.keep = None
+
+
 def detect(path: Path, corridor: Corridor, background: np.ndarray, start_s: float | None = None,
            end_s: float | None = None, capture_fps: float | None = None, expected_frames: int = 0,
            progress: Callable[[float], None] | None = None) -> list[FrameCandidates]:
@@ -136,13 +172,11 @@ def detect(path: Path, corridor: Corridor, background: np.ndarray, start_s: floa
     ys, xs = np.nonzero(roi)
     pick = rng.choice(len(ys), size=min(len(ys), 20000), replace=False)
     sample_idx = (ys[pick], xs[pick])
-    bg_level = float(np.median(bg[sample_idx].astype(np.float32).mean(axis=1)))
     max_area = max(60.0, np.pi / 4 * corridor.d_max ** 2 * 3.0)
     out: list[FrameCandidates] = []
     for k, (i, t, frame) in enumerate(frame_times(path, start_s, end_s, capture_fps)):
         img = frame[y0:y1, x0:x1]
-        level = float(np.median(img[sample_idx].astype(np.float32).mean(axis=1)))
-        gain = bg_level / level if level > 1 else 1.0
+        gain = brightness_gain(img[sample_idx], bg[sample_idx])
         if abs(gain - 1.0) > 0.01:
             img = cv2.convertScaleAbs(img, alpha=gain)
         d3 = cv2.absdiff(img, bg)
@@ -170,7 +204,7 @@ def detect(path: Path, corridor: Corridor, background: np.ndarray, start_s: floa
             mxx, myy, mxy = mo["mu20"] / mo["m00"], mo["mu02"] / mo["m00"], mo["mu11"] / mo["m00"]
             tr, det = mxx + myy, mxx * myy - mxy ** 2
             disc = np.sqrt(max(tr * tr / 4 - det, 0.0))
-            l1, l2 = tr / 2 + disc, max(tr / 2 - disc, 1e-6)
+            l1, l2 = max(tr / 2 + disc, 1e-6), max(tr / 2 - disc, 1e-6)
             px = img[sl][m].astype(np.float32)
             sat = float(np.mean(px.max(axis=1) - px.min(axis=1)) / max(1.0, np.mean(px.max(axis=1))))
             u, v, d_thr = cx + 0.5 + bx + x0, cy + 0.5 + by + y0, 2 * np.sqrt(area / np.pi)
@@ -188,9 +222,8 @@ def detect(path: Path, corridor: Corridor, background: np.ndarray, start_s: floa
             rng_d = corridor.diameter_range(cands[:, [U, V]])
             ok = np.isfinite(rng_d[:, 0]) & (cands[:, D] <= 1.8 * rng_d[:, 1] + 3.0) & (cands[:, D] >= 0.4 * rng_d[:, 0] - 1.5)
             cands = cands[ok]
-            if len(cands) > MAX_CANDIDATES:
-                cands = cands[np.argsort(-cands[:, PEAK] * np.sqrt(cands[:, AREA]))[:MAX_CANDIDATES]]
         out.append(FrameCandidates(index=i, t=t, cands=cands, gain=gain))
         if progress and k % 10 == 0 and expected_frames:
             progress(min(1.0, k / expected_frames))
+    _cap_candidates(out)
     return out

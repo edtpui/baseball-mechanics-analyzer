@@ -32,11 +32,14 @@ class Motion:
     pos: np.ndarray                       # (T, 12, 3) joint centres
     track: dict[str, np.ndarray]          # TRACK_KEYS -> (T, D) absolute positions
     track_up: np.ndarray                  # (D,) unit "up" in track coordinates
-    track_forward: np.ndarray | None      # (D,) unit vector toward the pitcher in track coordinates, None if unseen
+    track_forward: np.ndarray | None      # (D,) toward the pitcher in track coordinates, None if unseen; a unit
+                                          # vector, or longer by what an off-square camera foreshortens
     track_scale: float                    # leg length in track units
     heading_known: bool                   # +x of `pos` is the true direction to the pitcher
     fps: float
     hands_valid: np.ndarray | None = None  # (T,) both wrists/elbows really tracked (False = bridged)
+    event_hint: float | None = None        # contact time from the motion prior, when it explains the clip
+    camera_off_square_deg: float | None = None   # angle between the camera and the nearest square position
 
     def __post_init__(self) -> None:
         if self.pos.ndim != 3 or self.pos.shape[1:] != (len(J), 3):
@@ -160,4 +163,8 @@ def kinematics(m: Motion) -> dict[str, np.ndarray]:
     if m.track_forward is not None:
         out["pelvis_fwd_velo"] = derivative(m.track["mid_hip"] @ m.track_forward, t) / s
     out["hands_valid"] = m.hands_valid if m.hands_valid is not None else np.ones(len(t), dtype=bool)
+    if m.event_hint is not None:
+        out["event_hint"] = m.event_hint
+    if m.camera_off_square_deg is not None:
+        out["camera_off_square_deg"] = m.camera_off_square_deg
     return out

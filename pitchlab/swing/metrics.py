@@ -121,6 +121,11 @@ HANDS_WINDOWS = {
     "max_hand_speed": ("contact", 0.12, "contact", 0.0),
 }
 PEAK_WINDOW_S = (0.3, 0.02)        # rotation / arm / hand speed peaks: 300 ms before to 20 ms after contact
+AT_CONTACT = ("lead_knee_flexion_contact", "lead_knee_extension", "pelvis_rotation_contact",
+              "lead_elbow_flexion_contact", "fp_to_contact_time")      # need the contact frame itself
+STRIDE_LEAD_S = 0.35               # the lead knee is usually most bent at least this long before foot plant
+ENDS_EARLY = "The clip ends at or before contact."
+STARTS_LATE = "The clip starts after the leg lift."
 
 
 def hands_untracked(m: Motion, ev: Events, key: str) -> bool:
@@ -151,8 +156,12 @@ def _peak(x: np.ndarray, idx: np.ndarray) -> tuple[float, int | None]:
 def compute_metrics(m: Motion, kin: dict[str, np.ndarray], ev: Events,
                     height_per_leg_length: float = DEFAULT_HEIGHT_PER_LEG_LENGTH,
                     height_m: float | None = None,
-                    height_per_leg_length_3d: float = DEFAULT_HEIGHT_PER_LEG_LENGTH_3D) -> dict[str, float | None]:
+                    height_per_leg_length_3d: float = DEFAULT_HEIGHT_PER_LEG_LENGTH_3D,
+                    reasons: dict[str, str] | None = None) -> dict[str, float | None]:
+    """Every metric, None where it could not be measured. `reasons`, when given, is filled with why a metric
+    was withheld although its landmarks were there (the clip does not cover it)."""
     t = m.t
+    withheld: dict[str, str] = {}
     fp, ct, load = ev.fp, ev.contact, ev.load
     nan = float("nan")
     at_load = (lambda x: float(x[load])) if load is not None else (lambda x: nan)
@@ -165,12 +174,18 @@ def compute_metrics(m: Motion, kin: dict[str, np.ndarray], ev: Events,
         out["stride_length"] = nan
     d = m.pos[fp, J["lead_ankle"]] - m.pos[fp, J["rear_ankle"]]
     out["stride_angle"] = float(np.degrees(np.arctan2(-d[1], d[0])))
-    out["max_lead_knee_flexion"], _ = _peak(kin["lead_knee_flexion"], _window(t, t[fp] - 0.8, t[fp]))
+    out["max_lead_knee_flexion"], i_bend = _peak(kin["lead_knee_flexion"], _window(t, t[fp] - 0.8, t[fp]))
+    # a maximum on the first samples, or in a clip that covers neither a leg lift nor the time it usually takes,
+    # is only where the clip was cut
+    if i_bend is not None and (i_bend <= 1 or (ev.lift is None and t[fp] - t[0] < STRIDE_LEAD_S)):
+        withheld["max_lead_knee_flexion"] = STARTS_LATE
     out["lead_knee_flexion_fp"] = float(kin["lead_knee_flexion"][fp])
     out["lead_knee_flexion_contact"] = float(kin["lead_knee_flexion"][ct])
     out["lead_knee_extension"] = out["lead_knee_flexion_fp"] - out["lead_knee_flexion_contact"]
     if "pelvis_fwd_velo" in kin:
-        out["max_pelvis_fwd_velo"], _ = _peak(kin["pelvis_fwd_velo"], _window(t, t[fp] - 0.8, t[fp] + 0.05))
+        out["max_pelvis_fwd_velo"], i_move = _peak(kin["pelvis_fwd_velo"], _window(t, t[fp] - 0.8, t[fp] + 0.05))
+        if i_move is not None and i_move <= 1:
+            withheld["max_pelvis_fwd_velo"] = STARTS_LATE
     else:
         out["max_pelvis_fwd_velo"] = nan
 
@@ -209,4 +224,10 @@ def compute_metrics(m: Motion, kin: dict[str, np.ndarray], ev: Events,
     for k in HANDS_WINDOWS:
         if hands_untracked(m, ev, k):
             out[k] = nan
+    if not ev.contact_in_clip:
+        withheld |= {k: ENDS_EARLY for k in AT_CONTACT}
+    for k in withheld:
+        out[k] = nan
+    if reasons is not None:
+        reasons |= withheld
     return {k: (None if not np.isfinite(out[k]) else round(out[k], 4)) for k in METRIC_KEYS}

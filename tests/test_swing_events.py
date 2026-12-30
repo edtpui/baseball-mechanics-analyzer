@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from pitchlab.swing.events import Events, calib_for_view, detect_contact, detect_events, validate_order
+from pitchlab.swing.events import Events, calib_for_view, detect_contact, detect_events, locate_contact, validate_order
 
 CAL = {"contact_method": "image", "contact_offset_s": 0.062, "contact_offset_hand3d_s": 0.060,
        "contact_offset_torso_s": 0.040, "fp_method": "height", "fp_speed_fraction": 0.3, "fp_height": 0.015,
@@ -129,6 +129,74 @@ def test_blurred_hands_at_the_peak_are_noted():
     kin["hands_valid"] = valid
     ev = detect_events(t, kin, CAL)
     assert any("blurred" in n for n in ev.notes)
+
+
+def lose_hands(t, kin, lo, hi):
+    """Hands gone between two times: no speed there, and the follow-through is the fastest thing left."""
+    gone = (t >= lo) & (t <= hi)
+    for k in ("hand_speed_img", "hand_speed"):
+        kin[k] = np.where(gone, np.nan, kin[k])
+    kin["hands_valid"] = ~gone
+
+
+@pytest.mark.parametrize("fps", [30.0, 60.0, 240.0])
+def test_contact_with_lost_hands_comes_from_the_body(fps):
+    t, kin = synthetic_signals(fps=fps)
+    lose_hands(t, kin, 1.40, 1.54)
+    ev = detect_events(t, kin, CAL)
+    assert t[ev.contact] == pytest.approx(1.5, abs=0.51 / fps + 0.004)       # not 200 ms late in the follow-through
+    assert ev.source["contact"] == "estimated"
+    assert any("blurred" in n for n in ev.notes)
+
+
+def test_reconstructed_hands_are_not_timing_evidence():
+    # the prior filled the gap, with its own (here: wrong) idea of when the hands were fastest
+    t, kin = synthetic_signals()
+    kin["event_hint"] = 1.5
+    kin["hands_valid"] = ~((t > 1.38) & (t < 1.54))
+    kin["hand_speed_img"] = 10 * np.exp(-((t - 1.40) / 0.03) ** 2)
+    ev = detect_events(t, kin, CAL)
+    assert t[ev.contact] == pytest.approx(1.5, abs=1 / 240)
+    assert ev.source["contact"] == "estimated"
+
+
+def test_contact_combines_the_prior_with_the_peaks():
+    t, kin = synthetic_signals()
+    kin["event_hint"] = 1.508                                    # hands and shoulders both say 1.5
+    found = locate_contact(t, kin, CAL)
+    assert found.seen and found.time == pytest.approx(1.504, abs=0.001)
+    kin["torso_rot_velo"] = 900 * np.exp(-((t - 1.55) / 0.04) ** 2)          # disagrees by 90 ms: left out
+    assert locate_contact(t, kin, CAL).time == pytest.approx((2 * 1.508 + 1.5) / 3, abs=0.001)
+
+
+def test_off_square_camera_times_the_hands_in_3d():
+    t, kin = synthetic_signals()
+    kin["hand_speed_img"] = 10 * np.exp(-((t - 1.41) / 0.03) ** 2)           # 30 deg off square: peaks early
+    kin["event_hint"] = 1.5
+    assert locate_contact(t, kin | {"camera_off_square_deg": 30.0}, CAL).time == pytest.approx(1.5, abs=0.002)
+    assert locate_contact(t, kin | {"camera_off_square_deg": 3.0}, CAL).time < 1.496
+
+
+def test_clip_ending_before_contact_is_marked():
+    t, kin = synthetic_signals()
+    keep = t <= 1.47
+    kin = {k: v[keep] for k, v in kin.items()}
+    ev = detect_events(t[keep], kin, CAL)
+    assert not ev.contact_in_clip and ev.source["contact"] == "estimated"
+    assert any("ends at or before contact" in n for n in ev.notes)
+    assert detect_events(t, synthetic_signals()[1], CAL).contact_in_clip
+
+
+def test_fixed_events_stay_and_the_others_follow():
+    t, kin = synthetic_signals()
+    auto = detect_events(t, kin, CAL)
+    fp = auto.fp - 40                                             # before the detected load
+    ev = detect_events(t, kin, CAL, {"fp": fp})
+    assert ev.fp == fp and ev.source["fp"] == "manual"
+    assert ev.contact == auto.contact and ev.source["contact"] == "auto"
+    assert ev.load is None or ev.load < fp
+    moved = detect_events(t, kin, CAL, {"contact": auto.contact + 5})
+    assert moved.contact == auto.contact + 5 and moved.source["contact"] == "manual"
 
 
 def test_reference_foot_plant_is_the_front_foot_down_flat():

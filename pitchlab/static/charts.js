@@ -35,11 +35,43 @@ export function fmtNum(v, decimals = 0) {
   return v.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 
+const usable = v => v !== null && v !== undefined && isFinite(v);
+
+/** SVG path data of a series: `solid` through measured samples, `dashed` for every step touching another one. */
+export function linePaths(values, measured, X, Y) {
+  const out = { solid: "", dashed: "" };
+  const last = { solid: -1, dashed: -1 };
+  const at = i => `${X(i).toFixed(1)},${Y(values[i]).toFixed(1)}`;
+  const seen = i => !measured || measured[i] !== false;
+  for (let i = 0; i < values.length; i++) {
+    if (!usable(values[i])) continue;
+    const joined = i > 0 && usable(values[i - 1]);
+    if (!joined) {                                 // start of a run; a lone sample still shows as a dot
+      if (i + 1 >= values.length || !usable(values[i + 1])) out[seen(i) ? "solid" : "dashed"] += `M${at(i)}h0`;
+      continue;
+    }
+    const kind = seen(i) && seen(i - 1) ? "solid" : "dashed";
+    out[kind] += `${last[kind] === i - 1 ? "" : `M${at(i - 1)}`}L${at(i)}`;
+    last[kind] = i;
+  }
+  return out;
+}
+
+/** Index of the peak worth labelling, or -1 when the highest point, or a sample next to it, was not measured:
+ * the true peak may then lie in the part that was not seen. */
+export function peakIndex(values, measured) {
+  let bi = -1;
+  values.forEach((v, i) => { if (usable(v) && (bi < 0 || v > values[bi])) bi = i; });
+  if (bi >= 0 && measured && [bi - 1, bi, bi + 1].some(i => measured[i] === false)) return -1;
+  return bi;
+}
+
 /**
  * Line chart over a shared x array.
- * opts: { x: number[], series: [{name, values, color}], events: [{label, x}], height, yUnit,
+ * opts: { x: number[], series: [{name, values, color, measured}], events: [{label, x}], height, yUnit,
  *         xLabel, peakLabels: bool, onHover(index|null), title }
- * Returns { node, setPlayhead(x|null) }.
+ * `measured` (optional, bool per sample): false where the limb was not seen; that part is dashed and never
+ * labelled as a peak. Returns { node, setPlayhead(x|null) }.
  */
 export function lineChart(opts) {
   const wrap = document.createElement("div");
@@ -62,6 +94,17 @@ export function lineChart(opts) {
       legend.appendChild(item);
     }
     wrap.appendChild(legend);
+  }
+  if (opts.series.some(s => s.measured && s.values.some((v, i) => usable(v) && s.measured[i] === false))) {
+    const note = document.createElement("div");
+    note.className = "legend";
+    const item = document.createElement("span");
+    item.className = "legend-item";
+    const key = document.createElement("span");
+    key.className = "line-key dashed";
+    item.append(key, document.createTextNode("Dashed: limb not seen, position estimated"));
+    note.appendChild(item);
+    wrap.appendChild(note);
   }
   const plot = document.createElement("div");
   plot.className = "plot";
@@ -114,18 +157,13 @@ export function lineChart(opts) {
 
     const placed = [];   // [x0, x1, y] of peak labels already drawn, so close peaks do not print over each other
     for (const s of opts.series) {
-      let d = "";
-      let pen = false;
-      s.values.forEach((v, i) => {
-        if (v === null || !isFinite(v)) { pen = false; return; }
-        d += `${pen ? "L" : "M"}${X(xs[i]).toFixed(1)},${Y(v).toFixed(1)}`;
-        pen = true;
-      });
-      svg("path", { d, fill: "none", style: `stroke:${s.color}`, "stroke-width": 2, "stroke-linejoin": "round",
-                    "stroke-linecap": "round" }, root);
+      const paths = linePaths(s.values, s.measured, i => X(xs[i]), Y);
+      if (paths.solid) svg("path", { d: paths.solid, fill: "none", style: `stroke:${s.color}`, "stroke-width": 2, "stroke-linejoin": "round",
+                                     "stroke-linecap": "round" }, root);
+      if (paths.dashed) svg("path", { d: paths.dashed, fill: "none", style: `stroke:${s.color}`, "stroke-width": 1.5, "stroke-dasharray": "2 4",
+                                      "stroke-linejoin": "round" }, root);
       if (opts.peakLabels) {
-        let bi = -1;
-        s.values.forEach((v, i) => { if (v !== null && (bi < 0 || v > s.values[bi])) bi = i; });
+        const bi = peakIndex(s.values, s.measured);
         if (bi >= 0) {
           svg("circle", { cx: X(xs[bi]), cy: Y(s.values[bi]), r: 4, style: `fill:${s.color}`, class: "ring" }, root);
           const anchor = X(xs[bi]) > m.l + iw - 70 ? "end" : "start";
@@ -170,7 +208,7 @@ export function lineChart(opts) {
         val.textContent = `${fmtNum(s.values[i], opts.decimals || 0)}`;
         const name = document.createElement("span");
         name.className = "tip-name";
-        name.textContent = s.name;
+        name.textContent = s.measured && s.measured[i] === false && usable(s.values[i]) ? `${s.name} (estimated)` : s.name;
         row.append(key, val, name);
         tip.appendChild(row);
       }
@@ -209,6 +247,18 @@ export function lineChart(opts) {
     setPlayhead(x) { playheadX = x; if (wrap._setHead) wrap._setHead(x); },
     destroy() { ro.disconnect(); },
   };
+}
+
+/** CSV lines of a result's series, frames counted from 1. The `measuredKey` mask becomes a yes/no column
+ * "measured" saying whether the arm(s) were seen; results without the mask have no such column. */
+export function seriesCsv(s, measuredKey) {
+  const keys = Object.keys(s).filter(k => k !== "sample" && k !== "t_ms" && k !== measuredKey);
+  const mask = s[measuredKey];
+  const lines = [["frame", "t_ms", ...(mask ? ["measured"] : []), ...keys].join(",")];
+  for (let i = 0; i < s.t_ms.length; i++) {
+    lines.push([s.sample[i] + 1, s.t_ms[i], ...(mask ? [mask[i] ? "yes" : "no"] : []), ...keys.map(k => s[k][i] ?? "")].join(","));
+  }
+  return lines;
 }
 
 /** Reference distribution strip: p10-p90 track, p25-p75 band, median tick, the pitcher's dot. */

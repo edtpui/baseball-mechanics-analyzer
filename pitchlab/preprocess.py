@@ -7,17 +7,20 @@ at foot plant (camera-square or stride-aligned heading) -> mirroring of left-han
 """
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import tracking
+from .config import REFERENCE_DIR
 from .events import DEFAULT_CALIBRATION, detect_br, detect_fp, detect_pkh
 from .kinematics import Motion, kinematics
+from .motion_prior import load_prior, off_arm_side
 from .pose import PoseTrack
 from .signals import CUTOFF_ARM_HZ, CUTOFF_BODY_HZ, fill_gaps, lowpass, max_gap_s, smooth_skeleton
 from .skeleton import (J, MP, MP_ARM_PAIRS, MP_LEG_PAIRS, leg_length, leg_length_projected,
                        mediapipe_indices, mirror_y)
+from .tracking import median3
 
 VISIBILITY_MIN = 0.3
 ARM_TRUST_VISIBILITY = 0.7  # throwing elbow/wrist below this are treated as missing (motion blur)
@@ -26,6 +29,10 @@ ARM_TRUSTED_FRACTION_MIN = 0.4  # "rarely": in fewer than this share of the deli
 SWAP_RATIO = 0.5            # swap when the crossed assignment is this much closer to the previous frame
 SWAP_MAX_GAP_FRAMES = 3     # never judge a swap against a reference frame older than this
 MIN_FRAMES = 30
+SHOULDERS_MP = (11, 12)
+HAND_MARGIN = 40.0          # log-likelihood by which the motion must favour the other arm to overrule the user
+OFF_SQUARE_WARN_DEG, OFF_SQUARE_MAX_DEG = 12.0, 20.0    # camera angle off square: warned about / treated as angled
+STRIDE_MAX_OFF_DEG = 25.0   # beyond this the image no longer shows the stride's length
 ARM_MP_INDICES = list(range(13, 23))
 ARM_DECISION_PAIRS = [(13, 14), (15, 16)]   # elbows, wrists
 
@@ -48,6 +55,7 @@ class Prepared:
     frame_index: np.ndarray         # (T,) decoded-video frame index of each sample
     quality: dict = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    measured: np.ndarray | None = None   # (T, 33) False where a landmark was reconstructed, not seen
 
 
 def _swap_pairs(arr: np.ndarray, f: int, pairs: list[tuple[int, int]]) -> None:
@@ -88,6 +96,7 @@ def repair_swaps(image: np.ndarray, world: np.ndarray, vis: np.ndarray) -> dict[
             if not np.isfinite(image[f, idx]).all() or (min_vis and vis[f, idx].min() < min_vis):
                 continue
             if prev is not None and f - prev <= SWAP_MAX_GAP_FRAMES:
+                turned = image[prev, SHOULDERS_MP].copy() if np.isfinite(image[[prev, f]][:, SHOULDERS_MP]).all() else None
                 keep, cross = _cost(image, f, prev, decide)
                 swap = cross < SWAP_RATIO * keep
                 if swap and name == "arms":
@@ -97,6 +106,13 @@ def repair_swaps(image: np.ndarray, world: np.ndarray, vis: np.ndarray) -> dict[
                     for arr in (image, world, vis):
                         _swap_pairs(arr, f, pairs)
                     mask[f] = True
+                    if name == "legs" and turned is not None:
+                        # a mirrored body has its shoulders exchanged along with the hips: leaving them put the
+                        # hips and shoulders 180 degrees apart
+                        k, c = _cost(image, f, prev, [SHOULDERS_MP])
+                        if c < k:
+                            for arr in (image, world, vis):
+                                _swap_pairs(arr, f, [SHOULDERS_MP])
             prev = f
         swapped[name] = mask
     return swapped
@@ -128,18 +144,6 @@ def trusted_arm_frames(conf: np.ndarray, finite: np.ndarray, legs_swapped: np.nd
     return ok & ~legs_swapped, threshold
 
 
-def median3(x: np.ndarray) -> np.ndarray:
-    """Running 3-sample median along time (NaN-aware): removes one-frame outliers, keeps edges."""
-    out = np.array(x, dtype=float, copy=True)
-    if len(x) >= 3:
-        stack = np.stack([x[:-2], x[1:-1], x[2:]])
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            med = np.nanmedian(stack, axis=0)
-        out[1:-1] = np.where(np.isfinite(x[1:-1]), med, x[1:-1])
-    return out
-
-
 def _peak_speed(x: np.ndarray, t: np.ndarray) -> float:
     v = np.linalg.norm(np.gradient(x, t, axis=0), axis=-1)
     v = v[np.isfinite(v)]
@@ -155,7 +159,9 @@ def _leg_length_px(img_c: dict[str, np.ndarray]) -> float:
 
 
 def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
-            capture_fps: float | None = None, calib: dict | None = None) -> Prepared:
+            capture_fps: float | None = None, calib: dict | None = None,
+            event_guess: float | None = None) -> Prepared:
+    """`event_guess`: roughly when release is (seconds), if it is already known; saves searching the whole clip."""
     if throws not in ("auto", "R", "L"):
         raise ValueError("throws must be auto, R or L")
     if alignment not in ("square", "angled"):
@@ -181,21 +187,30 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
     image[low] = np.nan
     world[low] = np.nan
     swaps = repair_swaps(image, world, vis)
-    world = median3(world)          # single-frame jumps from the pose model (depth especially)
-    image = median3(image)
+    steady = median3(image)
 
     # throwing arm = the faster wrist relative to the pelvis, in the image (MediaPipe's depth is too
-    # jumpy for the arm at release to compare speeds in 3D)
-    img_hip = (image[:, MP["l_hip"]] + image[:, MP["r_hip"]]) / 2.0
-    speed_l = _peak_speed(image[:, MP["l_wrist"]] - img_hip, t)
-    speed_r = _peak_speed(image[:, MP["r_wrist"]] - img_hip, t)
+    # jumpy for the arm at release to compare speeds in 3D)...
+    img_hip = (steady[:, MP["l_hip"]] + steady[:, MP["r_hip"]]) / 2.0
+    speed_l = _peak_speed(steady[:, MP["l_wrist"]] - img_hip, t)
+    speed_r = _peak_speed(steady[:, MP["r_wrist"]] - img_hip, t)
     if max(speed_l, speed_r) == 0.0:
         raise PreprocessError("the wrists were never tracked")
     detected = "R" if speed_r >= speed_l else "L"
+    # ...unless the motion prior recognises the delivery: the whole body tells the arms apart even when the
+    # throwing hand, blurred out of tracking, never shows its speed
+    prior = load_prior(REFERENCE_DIR / tracking.PRIOR_FILE)
+    passes = [(p.image, p.world, p.visibility) for p in (track, *track.extra)]
+    recs = {s: tracking.reconstruct(prior, t, passes, mediapipe_indices(s), mediapipe_indices("L" if s == "R" else "R"),
+                                    s == "L", event_guess) for s in ("R", "L")}
+    costs = {s: r.fit.cost for s, r in recs.items() if r is not None}
+    if costs:
+        detected = min(costs, key=costs.get)
     used = detected
     if throws != "auto" and throws != detected:
         ratio = min(speed_l, speed_r) / max(speed_l, speed_r)
-        if ratio > 0.8:
+        clear = costs.get(throws, np.inf) - costs[detected] > HAND_MARGIN if costs else ratio <= 0.8
+        if not clear:
             used = throws     # arms similar: trust the user
         else:
             notes.append(f"You selected {'right' if throws == 'R' else 'left'}-handed, but the "
@@ -209,10 +224,10 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
     # hidden behind the body, which is expected.
     side = "r" if used == "R" else "l"
     arm_idx = [MP[f"{side}_elbow"], MP[f"{side}_wrist"]]
-    w_speed = np.linalg.norm(np.gradient(image[:, MP[f"{side}_wrist"]] - img_hip, t, axis=0), axis=-1)
+    w_speed = np.linalg.norm(np.gradient(steady[:, MP[f"{side}_wrist"]] - img_hip, t, axis=0), axis=-1)
     peak_t = t[int(np.nanargmax(w_speed))] if np.isfinite(w_speed).any() else t[len(t) // 2]
     arm_valid, arm_threshold = trusted_arm_frames(
-        track.visibility[:, arm_idx].min(axis=1), np.isfinite(image[:, arm_idx]).all(axis=(1, 2)),
+        vis[:, arm_idx].min(axis=1), np.isfinite(image[:, arm_idx]).all(axis=(1, 2)),
         swaps["legs"], track.detected, np.abs(t - peak_t) <= 0.6)
     if arm_threshold < ARM_TRUST_VISIBILITY:
         notes.append("The throwing arm was tracked with low confidence through most of the delivery (dim "
@@ -220,18 +235,36 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
     hand = [i for i in range(13, 23) if (i % 2 == 1) == (side == "l")] + arm_idx
     image[np.ix_(~arm_valid, hand)] = np.nan
     world[np.ix_(~arm_valid, hand)] = np.nan
+    # single-frame jumps from the pose model (depth especially); after the blurred arm frames are gone, so that
+    # their random positions do not leak into the good frames beside them
+    world = median3(world)
+    image = median3(image)
+
+    # around the delivery, the motion prior chooses between pose passes, rejects misplaced body parts and
+    # fills in the lost ones (tracking.py); without it (no prior, or not a pitch it knows) gaps are bridged below
+    idx = mediapipe_indices(used)
+    rec = recs[used]
+    if rec is not None:
+        tracking.apply(prior, t, track, image, world, idx, mediapipe_indices("L" if used == "R" else "R"), used == "L", rec)
+    measured = np.isfinite(image).all(axis=-1)
+    if rec is not None:
+        arm_valid = np.where(rec.inside, rec.measured[:, arm_idx].all(axis=1), arm_valid)
+        measured[rec.inside] = rec.measured[rec.inside]
+    seen3 = measured.copy()             # joints whose 3D position was seen, not only their place in the picture
+    if rec is not None:
+        seen3[rec.inside] = rec.measured3[rec.inside]
+    event_hint = None if rec is None else rec.fit.event_t
 
     max_gap = max_gap_s(fps)
     image = fill_gaps(image, t, max_gap)
     world = fill_gaps(world, t, max_gap)
 
-    idx = mediapipe_indices(used)
     names = ("t_shoulder", "t_elbow", "t_wrist", "g_shoulder", "g_elbow", "g_wrist",
              "r_hip", "r_knee", "r_ankle", "l_hip", "l_knee", "l_ankle")
     pos_cam = world[:, idx]
     if not np.isfinite(pos_cam).any(axis=(1, 2)).any():
         raise PreprocessError("no usable 3D landmarks")
-    pos_up = smooth_skeleton(pos_cam @ CAM_TO_UP.T, fps)
+    pos_up = smooth_skeleton(pos_cam @ CAM_TO_UP.T, fps, t)
 
     img_c = {nm: image[:, i] for nm, i in zip(names, idx)}
     lead = "l" if used == "R" else "r"          # the glove-side leg strides
@@ -242,15 +275,16 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
         # lead heel and toe: points on the foot itself, for the moment it touches down
         "l_heel": image[:, MP[f"{lead}_heel"]], "l_toe": image[:, MP[f"{lead}_foot"]],
     }
-    img_track = {k: lowpass(v, fps, CUTOFF_ARM_HZ if k == "t_wrist" else CUTOFF_BODY_HZ) for k, v in img_track.items()}
+    img_track = {k: lowpass(v, fps, CUTOFF_ARM_HZ if k == "t_wrist" else CUTOFF_BODY_HZ, t) for k, v in img_track.items()}
     scale_px = _leg_length_px(img_c)
     img_up = np.array([0.0, -1.0])
 
     # provisional events with rotation-invariant signals
     prov = Motion(t=t, pos=pos_up, track=img_track, track_up=img_up, track_forward=None,
-                  track_scale=scale_px, heading_known=False, fps=fps, arm_valid=arm_valid)
+                  track_scale=scale_px, heading_known=False, fps=fps, arm_valid=arm_valid,
+                  event_hint=event_hint)
     kin0 = kinematics(prov)
-    br, _ = detect_br(t, kin0["wrist_speed_bridged"], calib)
+    br, _ = detect_br(t, kin0["wrist_speed_bridged"], calib, event_hint)
     fp = detect_fp(t, kin0["foot_speed"], kin0["foot_pos"], br, detect_pkh(t, kin0["knee_height"], br), calib)
     if fp is None:
         fp = int(np.argmin(np.abs(t - (t[br] - calib["fp_to_br_median_s"]))))
@@ -259,10 +293,29 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
     if not np.isfinite(stride).all():
         raise PreprocessError("the feet are not visible at foot plant")
     sx, sy = stride[0], stride[1]
-    if abs(sx) >= abs(sy):
-        view = "side"
+    if rec is not None:
+        # the whole delivery shows the camera's angle better than one noisy 3D stride
+        along, away = np.cos(np.radians(rec.fit.yaw_deg)), np.sin(np.radians(rec.fit.yaw_deg))
+        if along * sx + away * sy <= 0:             # the feet disagree with the rest of the body
+            sx, sy = along, away
+        view = "side" if abs(along) >= abs(away) else "behind" if away > 0 else "front"
+        if view == "side" and np.sign(sx) != np.sign(along):
+            sx = -sx
+        if view != "side" and np.sign(sy) != np.sign(away):
+            sy = -sy
+        # degrees off square to the nearest camera axis
+        off_square = abs((rec.fit.yaw_deg + 45.0) % 90.0 - 45.0)
+        off_stride = abs((np.degrees(np.arctan2(sy, sx)) + 45.0) % 90.0 - 45.0)
+        if alignment == "square" and off_square > OFF_SQUARE_MAX_DEG and off_stride > OFF_SQUARE_WARN_DEG:
+            alignment = "angled"
+            notes.append(f"The camera looks about {off_square:.0f} degrees off square to the pitching direction, so the "
+                         "clip was analysed as filmed from an angle.")
+        elif alignment == "square" and off_square > OFF_SQUARE_WARN_DEG and off_stride > OFF_SQUARE_WARN_DEG:
+            notes.append(f"The camera may be about {off_square:.0f} degrees off square to the pitching direction; stride "
+                         "direction and pelvis/torso rotation at foot plant shift by that angle.")
     else:
-        view = "behind" if sy > 0 else "front"
+        off_square = 0.0 if alignment == "square" else float(np.degrees(np.arctan2(min(abs(sx), abs(sy)), max(abs(sx), abs(sy)))))
+        view = "side" if abs(sx) >= abs(sy) else "behind" if sy > 0 else "front"
     if alignment == "square":
         heading = np.array([np.sign(sx) or 1.0, 0.0, 0.0]) if view == "side" else \
             np.array([0.0, 1.0 if view == "behind" else -1.0, 0.0])
@@ -280,7 +333,14 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
     if view == "side":
         dx = img_track["l_ankle"][fp, 0] - img_track["r_ankle"][fp, 0]
         if np.isfinite(dx) and dx != 0:
-            forward_img = np.array([np.sign(dx), 0.0])
+            forward_img = np.array([np.sign(dx) if rec is None else np.sign(sx), 0.0])
+        if alignment == "angled" and forward_img is not None:
+            # travel toward home is foreshortened in the picture by the camera angle
+            if off_square <= STRIDE_MAX_OFF_DEG:
+                forward_img = forward_img / np.cos(np.radians(off_square))
+            else:
+                forward_img = None
+                notes.append("The camera is too far off square to measure stride length and pelvis speed.")
     if view != "side":
         notes.append("Camera is behind or in front of the pitcher: stride length and pelvis momentum "
                      "need a side-on view and are not reported.")
@@ -289,13 +349,16 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
                      "are not reported; the line to home is taken from the stride.")
 
     motion = Motion(t=t, pos=pos_lab, track=img_track, track_up=img_up, track_forward=forward_img,
-                    track_scale=scale_px, heading_known=alignment == "square", fps=fps, arm_valid=arm_valid)
+                    track_scale=scale_px, heading_known=alignment == "square", fps=fps, arm_valid=arm_valid,
+                    event_hint=event_hint, measured=seen3[:, idx], foot_seen=measured[:, idx[J["l_ankle"]]],
+                    # from the glove side, perspective shifts the hand against the shoulder
+                    hand_timing=rec is None or off_arm_side(rec.fit.yaw_deg, used == "L") <= OFF_SQUARE_WARN_DEG)
 
-    image_smooth = lowpass(image, fps, CUTOFF_BODY_HZ)
-    image_smooth[:, ARM_MP_INDICES] = lowpass(image[:, ARM_MP_INDICES], fps, CUTOFF_ARM_HZ)
+    image_smooth = lowpass(image, fps, CUTOFF_BODY_HZ, t)
+    image_smooth[:, ARM_MP_INDICES] = lowpass(image[:, ARM_MP_INDICES], fps, CUTOFF_ARM_HZ, t)
 
     win = (t >= t[fp] - 0.3) & (t <= t[br] + 0.1)
-    key_vis = track.visibility[:, [MP[f"{side}_wrist"], MP[f"{side}_elbow"],
+    key_vis = vis[:, [MP[f"{side}_wrist"], MP[f"{side}_elbow"],
                                    MP[f"{'l' if used == 'R' else 'r'}_ankle"]]]
     quality = {
         "frames": int(n),
@@ -309,6 +372,8 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
         "camera_view": view,
         "leg_length_px": scale_px,
         "leg_length_world_m": leg_length(pos_lab),
+        "tracking": tracking.summary(rec, track, win, {
+            "throwing arm": arm_idx, "glove arm": [idx[4], idx[5]], "legs": idx[6:]}),
         "throwing_wrist_speed_ratio": float(min(speed_l, speed_r) / max(speed_l, speed_r)),
     }
     for k in ("l_ankle", "r_ankle", "l_knee", "mid_hip"):
@@ -318,4 +383,4 @@ def prepare(track: PoseTrack, throws: str = "auto", alignment: str = "square",
             break
     return Prepared(motion=motion, throws=used, throws_detected=detected, camera_view=view,
                     heading_known=alignment == "square", image_smooth=image_smooth,
-                    frame_index=track.frame_index, quality=quality, notes=notes)
+                    frame_index=track.frame_index, quality=quality, notes=notes, measured=measured)

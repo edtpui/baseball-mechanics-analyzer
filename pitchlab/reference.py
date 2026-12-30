@@ -26,7 +26,9 @@ def fps_bucket(fps: float) -> str:
         return "240"
     if fps >= 90:
         return "120"
-    return "60"
+    if fps >= 45:
+        return "60"
+    return "30"
 
 
 def velocity_band(mph: float | None) -> str | None:
@@ -81,27 +83,45 @@ class Reference:
         m = self.bundle["mapping"].get(key)
         return 1.0 if m is None else m["scale"]
 
-    def percentile(self, key: str, raw: float | None) -> float | None:
-        d = self.bundle["distributions"].get(key)
-        if raw is None or d is None or not d["values"]:
+    def distribution(self, key: str, fps: float) -> dict:
+        """The reference group as seen at the clip's frame rate: peak speeds and angles at a fast-moving instant
+        read lower at 30-60 fps, so a clip is compared with pitches simulated at its own rate."""
+        by_fps = self.bundle.get("distributions_by_fps", {}).get(fps_bucket(fps), {})
+        return by_fps.get(key) or self.bundle["distributions"].get(key, {})
+
+    def plausible(self, key: str, raw: float | None, fps: float) -> bool:
+        """False for a value no pitcher produces (a tracking failure): more than two standard deviations beyond
+        the most extreme pitches of the reference group."""
+        d = self.distribution(key, fps)
+        if raw is None or not d.get("values"):
+            return True
+        vals = d["values"]
+        k = int(0.005 * len(vals))
+        return vals[k] - 2 * d["sd"] <= raw <= vals[-1 - k] + 2 * d["sd"]
+
+    def percentile(self, key: str, raw: float | None, fps: float = 240.0) -> float | None:
+        d = self.distribution(key, fps)
+        if raw is None or not d.get("values"):
             return None
         vals = d["values"]
         lo, hi = bisect_left(vals, raw), bisect_right(vals, raw)
         return 100.0 * (lo + 0.5 * (hi - lo)) / len(vals)
 
     def rating(self, key: str, fps: float) -> str:
-        return self.bundle["ratings"][fps_bucket(fps)].get(key, "low")
+        return self.bundle["ratings"].get(fps_bucket(fps), {}).get(key, "low")
 
     def compare(self, raw: dict[str, float | None], fps: float, *, unavailable: dict[str, str],
-                velo_mph: float | None = None, level: str | None = None) -> list[dict]:
-        """One entry per metric with display value, percentile, typical ranges and confidence."""
+                velo_mph: float | None = None, level: str | None = None,
+                poorly_seen: set[str] = frozenset()) -> list[dict]:
+        """One entry per metric with display value, percentile, typical ranges and confidence. Metrics in
+        `poorly_seen` rest on reconstructed body positions and are rated low whatever the frame rate."""
         bucket = fps_bucket(fps)
         band = velocity_band(velo_mph)
         out = []
         for md in METRICS:
             key = md.key
             v = raw.get(key)
-            dist = self.bundle["distributions"].get(key, {})
+            dist = self.distribution(key, fps)
             pct = dist.get("percentiles", {})
             typical = {p: self.display(key, pct[p]) for p in ("10", "25", "50", "75", "90")} if pct else None
             band_stats = None
@@ -113,15 +133,16 @@ class Reference:
             if level and dist.get("by_level", {}).get(level):
                 b = dist["by_level"][level]
                 level_stats = {"level": level, "n": b["n"], **{p: self.display(key, b[p]) for p in ("25", "50", "75")}}
-            rel = self.bundle["reliability"][bucket].get(key, {})
+            rel = self.bundle["reliability"].get(bucket, {}).get(key, {})
             mae = rel.get("mae")
             out.append({
                 "key": key, "label": md.label, "unit": md.unit, "group": md.group,
                 "description": md.description, "decimals": md.decimals,
                 "raw": v, "value": self.display(key, v), "calibrated": key in self.bundle["mapping"],
-                "percentile": self.percentile(key, v),
+                "percentile": self.percentile(key, v, fps),
                 "typical": typical, "band": band_stats, "level": level_stats,
-                "rating": self.rating(key, fps) if v is not None else None,
+                "rating": None if v is None else "low" if key in poorly_seen else self.rating(key, fps),
+                "reconstructed": key in poorly_seen,
                 "reliability_r": rel.get("r"), "validity_r": self.bundle["validity"].get(key, {}).get("r"),
                 "error_margin": None if mae is None else abs(mae * self.display_scale(key)),
                 "velocity_correlation": self.bundle.get("velocity_correlation", {}).get(key),

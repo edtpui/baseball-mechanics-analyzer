@@ -12,10 +12,14 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from .. import tracking
+from ..motion_prior import MotionPrior
+from ..pose import N_LANDMARKS, PoseTrack
 from .config import DRIVELINE_DIR
 from .kinematics import Motion
-from .signals import fill_gaps, lowpass, max_gap_s, resample, smooth_skeleton
-from .skeleton import J, JOINTS, driveline_columns, leg_length, leg_length_projected, mirror_y
+from .signals import CUTOFF_ARM_HZ, CUTOFF_BODY_HZ, fill_gaps, lowpass, max_gap_s, resample, smooth_skeleton
+from .skeleton import (J, JOINTS, MP, MP_ARM_INDICES, driveline_columns, leg_length, leg_length_projected, mediapipe_indices,
+                       mirror_y, scale_window)
 
 # fc = front-foot contact (10% body weight on the front plate), fp = foot plant (100%), contact = ball contact
 EVENT_COLUMNS = {"fc": "fp_10_time", "fp": "fp_100_time", "contact": "contact_time"}
@@ -31,7 +35,6 @@ NOISE_SIGMA_M = {
 }
 LOW_FREQ_FRACTION = 0.6     # slow (drifting) error component, as a fraction of the per-frame sigma
 LOW_FREQ_HZ = 2.0
-HAND_JOINTS = ("rear_elbow", "rear_wrist", "lead_elbow", "lead_wrist")
 
 
 @dataclass
@@ -141,24 +144,28 @@ def random_camera(view: str, rng: np.random.Generator) -> Camera:
     return Camera("behind", rng.uniform(3.5, 8.0), rng.uniform(0.8, 1.6), rng.uniform(-0.5, 0.5))
 
 
+# lab -> camera axes (x right, y down, z away)
+CAMERA_AXES = {"side": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]),
+               "behind": np.array([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]])}
+
+
 def _project(points: np.ndarray, cam: Camera, centre: np.ndarray) -> np.ndarray:
     """Normalised pinhole image coordinates (x right, y down) of (..., 3) lab points."""
     cx, cy = float(centre[0]), float(centre[1])
     if cam.view == "side":
-        R = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
         C = np.array([cx + cam.offset, cy - cam.distance, cam.height])
     else:
-        R = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]])
         C = np.array([cx - cam.distance, cy + cam.offset, cam.height])
-    pc = (points - C) @ R.T
+    pc = (points - C) @ CAMERA_AXES[cam.view].T
     return pc[..., :2] / pc[..., 2:3]
 
 
-def view_track(pos: np.ndarray, view: str, camera: Camera | None = None) -> tuple[dict, np.ndarray, np.ndarray | None, float]:
+def view_track(pos: np.ndarray, view: str, camera: Camera | None = None,
+               sel: np.ndarray | None = None) -> tuple[dict, np.ndarray, np.ndarray | None, float]:
     """Absolute tracks as a static camera would record them: (track, up, forward-or-None, leg-length
     scale). The video pipeline measures foot plant, stride and the forward move in the image, so the
     reference does too - including perspective, which turns motion toward or away from the lens into
-    image motion."""
+    image motion. `sel` are the frames that set the scale (skeleton.scale_window)."""
     if view not in VIEWS:
         raise ValueError(f"view must be one of {VIEWS}")
     raw = _lab_track(pos)
@@ -171,22 +178,28 @@ def view_track(pos: np.ndarray, view: str, camera: Camera | None = None) -> tupl
     proj = {k: _project(v, cam, centre) for k, v in raw.items()}
     legs = (_project(pos[:, J[n]], cam, centre)
             for n in ("rear_hip", "rear_knee", "rear_ankle", "lead_hip", "lead_knee", "lead_ankle"))
-    scale = leg_length_projected(*legs)
+    scale = leg_length_projected(*legs, sel=sel)
     forward = np.array([1.0, 0.0]) if view == "side" else None
     return proj, np.array([0.0, -1.0]), forward, scale
 
 
-def side_leg_length_m(pos: np.ndarray) -> float:
+def side_leg_length_m(pos: np.ndarray, sel: np.ndarray | None = None) -> float:
     """Least-foreshortened leg length seen side-on, in metres (orthographic x-z projection) - the same
     definition the image track uses, so height / this ratio converts image distances to % height."""
     P = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     return leg_length_projected(*(pos[:, J[n]] @ P.T for n in ("rear_hip", "rear_knee", "rear_ankle",
-                                                               "lead_hip", "lead_knee", "lead_ankle")))
+                                                               "lead_hip", "lead_knee", "lead_ankle")), sel=sel)
+
+
+def swing_frames(tr: Trial, t: np.ndarray) -> np.ndarray | None:
+    """The frames of `t` that set the image scale, None when the trial has no contact time."""
+    ct = tr.events_s.get("contact", np.nan)
+    return scale_window(t, ct) if np.isfinite(ct) else None
 
 
 def clean_motion(tr: Trial, view: str = "side") -> Motion:
     """The lab data as-is, tracks seen by the nominal camera."""
-    track, up, fwd, scale = view_track(tr.pos, view)
+    track, up, fwd, scale = view_track(tr.pos, view, sel=swing_frames(tr, tr.t))
     return Motion(t=tr.t, pos=tr.pos, track=track, track_up=up, track_forward=fwd, track_scale=scale,
                   heading_known=True, fps=1.0 / float(np.median(np.diff(tr.t))))
 
@@ -194,21 +207,42 @@ def clean_motion(tr: Trial, view: str = "side") -> Motion:
 # Chance that the hands (both wrists and elbows) are blurred out of tracking for 1-3 frames around
 # contact, by frame rate. Assumed values: hitters' hands move about a third as fast as a pitcher's at
 # release, so these sit below the pitching analyzer's throwing-arm figures.
-HANDS_DROPOUT_P = {240: 0.05, 120: 0.2, 60: 0.45}
+HANDS_DROPOUT_P = {240: 0.05, 120: 0.2, 60: 0.45, 30: 0.7}
+FOCAL_PX = 1100.0
 
 
 def hands_dropout_p(fps: float) -> float:
     return HANDS_DROPOUT_P[min(HANDS_DROPOUT_P, key=lambda f: abs(f - fps))]
 
 
+def _pose_track(noisy: np.ndarray, t: np.ndarray, cam: Camera) -> PoseTrack:
+    """What the pose model would report for the joints `noisy` (T, 12, 3) seen by `cam`: a right-hander, since
+    the lab data is right-hander-normalised. Hands, feet and face copy the nearest joint."""
+    idx = mediapipe_indices("R")
+    lm = np.empty((len(t), N_LANDMARKS, 3))
+    lm[:, idx] = noisy
+    lm[:, :11] = ((noisy[:, J["rear_shoulder"]] + noisy[:, J["lead_shoulder"]]) / 2.0)[:, None]
+    for side, hand in (("l", (17, 19, 21)), ("r", (18, 20, 22))):
+        lm[:, hand] = lm[:, [MP[f"{side}_wrist"]]]
+        lm[:, [MP[f"{side}_heel"], MP[f"{side}_foot"]]] = lm[:, [MP[f"{side}_ankle"]]]
+    mid_hip = (lm[:, MP["l_hip"]] + lm[:, MP["r_hip"]]) / 2.0
+    image = _project(lm, cam, np.nanmean(mid_hip, axis=0)) * FOCAL_PX
+    world = (lm - mid_hip[:, None]) @ CAMERA_AXES[cam.view].T
+    return PoseTrack(t=t, frame_index=np.arange(len(t)), image=image, world=world,
+                     visibility=np.full((len(t), N_LANDMARKS), 0.99), detected=np.ones(len(t), dtype=bool),
+                     width=0, height=0)
+
+
 def simulate_video(tr: Trial, fps: float, noise_scale: float, rng: np.random.Generator,
                    heading_known: bool = True, view: str = "side", camera: Camera | str = "random",
-                   dropout_p: float = 0.0) -> Motion:
-    """Resample to `fps`, add per-frame and slowly drifting joint noise, then smooth exactly like the
-    video pipeline does; tracks are what a camera at `view` records ("random" draws a realistic
-    tripod position, "nominal" uses NOMINAL_CAMERAS). With probability `dropout_p` both wrists and
-    elbows go missing for 1-3 frames within 40 ms before to 20 ms after contact and are bridged by
-    interpolation, as blurred frames are in the video pipeline."""
+                   dropout_p: float = 0.0, prior: MotionPrior | None = None) -> Motion:
+    """What the video pipeline makes of this swing: resampled to `fps`, per-frame and slowly drifting joint
+    noise added, seen by a camera at `view` ("random" draws a realistic tripod position, "nominal" uses
+    NOMINAL_CAMERAS), then cleaned up exactly like a clip in preprocess.prepare - 3-sample median, motion
+    prior, short gaps bridged, smoothing. With probability `dropout_p` both wrists and elbows go missing for 1-3
+    frames within 40 ms before to 20 ms after contact. `prior` must be one learned WITHOUT this athlete, or the
+    simulated accuracy is better than a new hitter would get; None bridges the gap by a straight line, as the
+    app does without a prior."""
     t_new = np.arange(tr.t[0], tr.t[-1], 1.0 / fps)
     pos = resample(tr.pos, tr.t, t_new)
     sig = np.array([NOISE_SIGMA_M[j] for j in JOINTS]) * noise_scale
@@ -224,24 +258,28 @@ def simulate_video(tr: Trial, fps: float, noise_scale: float, rng: np.random.Gen
         length = int(rng.integers(1, 4))
         start = int(rng.integers(lo, max(lo, hi - length + 1) + 1))
         hands_valid[start:start + length] = False
-        noisy[np.ix_(~hands_valid, [J[n] for n in HAND_JOINTS])] = np.nan
-        noisy = fill_gaps(noisy, t_new, max_gap_s(fps))
-    # MediaPipe's 3D landmarks are pelvis-centred per frame before the app filters them; with different
-    # arm/body cut-offs that order matters, so the simulation centres first as well.
-    mid_hip = (noisy[:, J["rear_hip"]] + noisy[:, J["lead_hip"]]) / 2.0
-    centred = smooth_skeleton(noisy - mid_hip[:, None, :], fps)
-    smooth = smooth_skeleton(noisy, fps)          # absolute positions -> camera tracks
-    if view == "3d":
-        cam = None
-    elif camera == "random":
-        cam = random_camera(view, rng)
-    elif camera == "nominal":
-        cam = NOMINAL_CAMERAS[view]
-    else:
-        cam = camera
-    track, up, fwd, scale = view_track(smooth, view, cam)
-    return Motion(t=t_new, pos=centred, track=track, track_up=up, track_forward=fwd, track_scale=scale,
-                  heading_known=heading_known, fps=fps, hands_valid=hands_valid)
+    cam = camera if isinstance(camera, Camera) else random_camera(view, rng) if camera == "random" else NOMINAL_CAMERAS[view]
+
+    seen = _pose_track(noisy, t_new, cam)
+    hands = np.ix_(~hands_valid, MP_ARM_INDICES)
+    seen.visibility[hands] = 0.0
+    image, world = tracking.median3(seen.image), tracking.median3(seen.world)
+    image[hands] = np.nan
+    world[hands] = np.nan
+    idx = mediapipe_indices("R")
+    rec = tracking.apply(prior, t_new, seen, image, world, idx, mediapipe_indices("L"), False)
+    if rec is not None:
+        hands_valid = np.where(rec.inside, rec.measured[:, [MP["l_elbow"], MP["r_elbow"], MP["l_wrist"], MP["r_wrist"]]]
+                               .all(axis=1), hands_valid)
+    image, world = (fill_gaps(x, t_new, max_gap_s(fps))[:, idx] for x in (image, world))
+    pixels = lowpass(image, fps, CUTOFF_BODY_HZ)
+    pixels[:, [J["rear_wrist"], J["lead_wrist"]]] = lowpass(image[:, [J["rear_wrist"], J["lead_wrist"]]], fps, CUTOFF_ARM_HZ)
+    track = _lab_track(pixels)
+    legs = (image[:, J[n]] for n in ("rear_hip", "rear_knee", "rear_ankle", "lead_hip", "lead_knee", "lead_ankle"))
+    return Motion(t=t_new, pos=smooth_skeleton(world @ CAMERA_AXES[view], fps), track=track,
+                  track_up=np.array([0.0, -1.0]), track_forward=np.array([1.0, 0.0]) if view == "side" else None,
+                  track_scale=leg_length_projected(*legs, sel=swing_frames(tr, t_new)), heading_known=heading_known,
+                  fps=fps, hands_valid=hands_valid, event_hint=None if rec is None else rec.fit.event_t)
 
 
 def true_event_indices(tr: Trial, t: np.ndarray) -> dict[str, int | None]:
