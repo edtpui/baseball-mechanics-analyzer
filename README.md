@@ -16,7 +16,7 @@ metric by metric.
 
 Three analyses share one local web application. *Pitching mechanics* and *swing mechanics* estimate pose with MediaPipe, repair
 lost or misplaced limbs with a statistical motion prior learned from motion capture, detect the key events and compute 26 and 25
-kinematic metrics. *Pitch tracking* calibrates the camera from home plate, follows the ball and reads its spin from the seams.
+kinematic metrics; for swings the bat itself is followed and reconstructed in 3D. *Pitch tracking* calibrates the camera from home plate, follows the ball and reads its spin from the seams.
 The mechanics analyses are calibrated on the Driveline OpenBiomechanics datasets (411 pitches from 100 pitchers and 677 swings
 from 98 hitters) by passing the laboratory data through a simulated phone camera and the same code that processes real clips.
 
@@ -33,6 +33,8 @@ motion capture or radar on real footage, and the work has not been peer reviewed
 - **Reconstruction of limbs lost to motion blur.** A motion prior (mean delivery or swing plus principal components) rejects
   impossible positions, chooses between pose passes and fills gaps. Reconstructed limbs are drawn dashed, and pitching metrics of the
   throwing arm are not reported from them.
+- **The bat in 3D from one camera.** The barrel is followed through the blur and lifted to 3D with a motion model learned from
+  bat markers: bat speed, attack angle, swing plane, swing length and seven more, each with its uncertainty.
 - **Ball flight and seam spin from one camera**, with a stated uncertainty on every estimate.
 - **Selective reporting.** Models with a cross-validated R² below 0.25, implausible values and low-rated spin fits are
   withheld rather than displayed.
@@ -74,6 +76,20 @@ prior had not seen these athletes.
 | Stride length, r with the clean clip | 0.42 | **0.98** |
 | Hip-shoulder separation at foot plant, r | 0.55 | **0.86** |
 
+### Bat path
+
+120 lab swings filmed by a simulated phone, hitters the motion model had not seen, 240 fps, side-on.
+
+| | Typical error | 90th percentile |
+|---|---|---|
+| Moment of contact | 1.2 ms | 3.2 ms |
+| Bat speed | 1.9 mph | 4.9 mph |
+| Attack angle | 1.5° | 3.7° |
+| Vertical bat angle | 2.2° | 5.8° |
+| Swing length | 0.2 ft | 0.5 ft |
+
+On the one real clip checked by hand, the end of the barrel was off by a median of 2 cm.
+
 ### Ball flight
 
 54 synthetic clips held out from tuning, 18 per camera position, at 60, 120 and 240 fps.
@@ -94,7 +110,7 @@ Five-fold cross-validation grouped by athlete, on simulated 240 fps clips, using
 |---|---|---|---|---|
 | Pitch velocity | 3.1 mph | 0.32 | 3.7 mph | yes |
 | Elbow varus torque | 10.7 N·m | 0.46 | 11.8 N·m | yes |
-| Bat speed | 3.3 mph | 0.28 | 3.5 mph | yes |
+| Bat speed (when the bat was not followed) | 3.3 mph | 0.28 | 3.5 mph | yes |
 | Exit velocity | 5.4 mph | 0.12 | 5.7 mph | no |
 
 Mechanics add little to body size here. That is a negative result, and the reason these estimates should be read as rough.
@@ -133,8 +149,8 @@ flowchart LR
 ## Limitations
 
 - **No field validation.** Simulation only approximates blur, occlusion, lens distortion and pose-model bias, so every accuracy
-  figure is a best case. Two real pitching clips have been checked by hand. The full swing pipeline has not been run on real
-  footage, and pitch tracking has not been compared with radar.
+  figure is a best case. Two real pitching clips have been checked by hand. The swing pipeline has been run on one real
+  clip, without a bat sensor to compare with, and pitch tracking has not been compared with radar.
 - **Reference population.** The athletes are mostly college players. Youth players, and game swings, sit outside the reference
   group.
 - **Frame rate matters.** At 30 and 60 fps, fast segments are partly reconstructed: what pitchers typically do, not a
@@ -150,7 +166,7 @@ The app runs locally. Video never leaves the machine; the only network call is a
 to the Anthropic API when a key is set and the button is pressed.
 
 The data and models are not in the repository. These steps download them (about 75 MB for pitching and 290 MB unpacked for hitting)
-and build the reference bundles, which takes roughly 10 to 15 minutes. Commands are for Windows PowerShell and Python 3.14.
+and build the reference bundles, which takes roughly 15 to 25 minutes. Commands are for Windows PowerShell and Python 3.14.
 
 ```powershell
 git clone https://github.com/edtpui/baseball-mechanics-analyzer.git
@@ -161,6 +177,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe scripts\build_reference.py
 .\.venv\Scripts\python.exe scripts\swing_fetch_assets.py
 .\.venv\Scripts\python.exe scripts\swing_build_reference.py
+.\.venv\Scripts\python.exe scripts\bat_build_reference.py
 .\run.ps1                      # http://127.0.0.1:8091
 ```
 
@@ -178,6 +195,7 @@ clip, and the camera side-on at hip to waist height. Pitch tracking uses a diffe
 |---|---|
 | Pitching validity, reliability, event timing and models | `scripts/build_reference.py` |
 | Swing validity, reliability, event timing and models | `scripts/swing_build_reference.py` |
+| Bat path errors | `scripts/bat_build_reference.py` |
 | Figures 1 and 2 | `scripts/make_figures.py` (needs `matplotlib`) |
 | Synthetic ball-flight clips | `tests/flight_synth.py`, used by `tests/test_flight.py` |
 

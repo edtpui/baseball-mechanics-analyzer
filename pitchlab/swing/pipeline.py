@@ -12,6 +12,8 @@ import numpy as np
 
 from . import __version__
 from ..pipeline import AnalysisError as _AppAnalysisError
+from . import bat_track
+from .bat import DEFAULT_BAT_M, IN
 from .. import tracking
 from ..motion_prior import load_prior
 from .coaching import findings, rules_report
@@ -55,6 +57,7 @@ class Options:
     height_cm: float | None = None
     weight_kg: float | None = None
     bat_speed_mph: float | None = None   # bat-sensor reading, optional (picks the comparison band)
+    bat_length_in: float | None = None   # sets the scale of the bat's path; 33 in when not given
     level: str | None = None
     label: str = ""
 
@@ -66,7 +69,8 @@ class Options:
         if self.model not in MODEL_VARIANTS:
             raise ValueError(f"model must be one of {', '.join(MODEL_VARIANTS)}")
         checks = {"capture_fps": (15, 2000), "trim_start_s": (0, 36000), "trim_end_s": (0, 36000),
-                  "height_cm": (120, 230), "weight_kg": (30, 200), "bat_speed_mph": (30, 110)}
+                  "height_cm": (120, 230), "weight_kg": (30, 200), "bat_speed_mph": (30, 110),
+                  "bat_length_in": (24, 36)}
         for name, (lo, hi) in checks.items():
             v = getattr(self, name)
             if v is not None and not (lo <= v <= hi):
@@ -82,6 +86,10 @@ class Options:
     def from_dict(cls, d: dict) -> "Options":
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in d.items() if k in known}).validate()
+
+    @property
+    def bat_m(self) -> float:
+        return self.bat_length_in * IN if self.bat_length_in else DEFAULT_BAT_M
 
     @property
     def height_m(self) -> float | None:
@@ -234,7 +242,7 @@ def _drop_implausible(raw: dict, fps: float, view: str, ref: Reference, withheld
             raw[k] = None
 
 
-def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: dict) -> dict:
+def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: dict, bat: dict | None = None) -> dict:
     kin = kinematics(prep.motion)
     withheld: dict[str, str] = {}
     raw = compute_metrics(prep.motion, kin, ev, ref.height_per_leg_length, opts.height_m, ref.height_per_leg_length_3d,
@@ -258,6 +266,8 @@ def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: d
     speed_for_band = None
     if opts.bat_speed_mph:
         speed_for_band, band_source = opts.bat_speed_mph, "sensor"
+    elif bat and bat["available"]:
+        speed_for_band, band_source = next(m["value"] for m in bat["metrics"] if m["key"] == "bat_speed"), "measured"
     else:
         bp = next((p for p in predictions if p["target"] == "bat_speed_mph" and p["reportable"]), None)
         if bp:
@@ -301,6 +311,7 @@ def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: d
         "comparison_band": None if speed_for_band is None else {
             "bat_speed_mph": speed_for_band, "source": band_source, "band": bat_speed_band(speed_for_band)},
         "predictions": predictions,
+        "bat": bat,
         "series": _series(prep, kin, ev, hand_mph_per_ll),
         # ms from contact for every analysed sample: exact on variable-frame-rate clips, where
         # "sample / fps" is not
@@ -309,6 +320,48 @@ def assemble(prep: Prepared, ev: Events, ref: Reference, opts: Options, video: d
     result["findings"] = findings(metrics)
     result["report"] = {"source": "rules", "text": rules_report(result)}
     return result
+
+
+# ------------------------------------------------------------------------------------------ the bat
+def _bat_result(fit, seen, prep: Prepared, opts: Options, marks: list[dict]) -> dict:
+    fps = prep.quality["fps_effective"]
+    why = bat_track.failure(fit, seen, fps, marks)
+    if why:
+        # below the frame-rate limit marks cannot help either, so the page is not told where they could go
+        where = {"markable": [int(seen.sample[0]), int(seen.sample[-1])]} if fps >= bat_track.MIN_FPS else {}
+        return {"available": False, "reason": why, "marks": marks} | where
+    off = (prep.quality.get("camera_off_square_deg") or 0.0) > OFF_SQUARE_WARN_DEG or not prep.heading_known
+    return bat_track.quiet(bat_track.describe, fit, seen, fps, prep.camera_view, opts.bat_m, opts.bat_length_in is None, off, marks) \
+        | {"marks": marks, "markable": [int(seen.sample[0]), int(seen.sample[-1])]}
+
+
+def _find_bat(readable: Path, analysis_dir: Path, prep: Prepared, ev: Events, ref: Reference, opts: Options, size: tuple[int, int]):
+    """(the fit or None, where to draw it, its description). A clip without a trackable bat still gets its body analysis."""
+    (analysis_dir / "bat.npz").unlink(missing_ok=True)           # an earlier run's, with other settings
+    if not bat_track.available():
+        return None, None, {"available": False, "reason": "The bat model is not built (scripts/bat_build_reference.py).", "marks": []}
+    try:
+        seen, fit = bat_track.quiet(bat_track.look, readable, prep, opts.height_m, ref.height_per_leg_length, prep.motion.t[ev.contact],
+                                    size, opts.bat_m, opts.trim_start_s, opts.trim_end_s)
+        seen.save(analysis_dir / "bat.npz")
+        out = _bat_result(fit, seen, prep, opts, [])
+        if not out["available"]:
+            return None, None, out
+        return fit, bat_track.image_path(fit, prep.motion.t), out
+    except Exception:  # noqa: BLE001 - the bat must never cost the user the rest of the analysis
+        log.exception("bat tracking failed")
+        return None, None, {"available": False, "reason": "Looking for the bat failed on this clip.", "marks": []}
+
+
+def _contact_from_bat(prep: Prepared, kin: dict, ev: Events, ref: Reference, fit, fixed: dict[str, int] | None = None) -> Events:
+    """The barrel gives contact to a millisecond or two, the body to several: take it from the bat."""
+    t = prep.motion.t
+    if fit is None or not t[0] < fit.contact_t < t[-1]:
+        return ev
+    k = int(np.argmin(np.abs(t - fit.contact_t)))
+    out = detect_events(t, kin, calib_for_view(ref.calibration, prep.camera_view), (fixed or {}) | {"contact": k})
+    out.source["contact"] = "bat"
+    return out
 
 
 # ------------------------------------------------------------------------------------------ running
@@ -380,20 +433,23 @@ def run(analysis_dir: Path, opts: Options, input_path: Path,
         raise AnalysisError(f"Could not analyse the motion: {exc}") from exc
 
     video = info.as_dict() | {"decoded_path": readable.name, "analysis_size": [track.width, track.height]}
-    result = assemble(prep, ev, ref, opts, video)
+    progress(0.74, "Following the bat")
+    bat_fit, drawn, bat = _find_bat(readable, analysis_dir, prep, ev, ref, opts, (track.width, track.height))
+    ev = _contact_from_bat(prep, kin, ev, ref, bat_fit)
+    result = assemble(prep, ev, ref, opts, video, bat)
     if result["quality"]["swing_check"]["fail"]:
         raise AnalysisError(swing_failure_message(result["quality"]["swing_check"]))
 
     progress(0.8, "Rendering key frames")
     result["keyframes"] = render_keyframes(readable, analysis_dir / "keyframes", prep.frame_index, prep.image_smooth,
                                            (track.width, track.height), prep.bats, ev.as_dict(), RENDER_MAX_SIDE,
-                                           opts.trim_start_s, opts.trim_end_s, prep.measured)
+                                           opts.trim_start_s, opts.trim_end_s, prep.measured, drawn, prep.motion.t)
     progress(0.83, "Rendering overlay video")
     size = render_overlay(readable, analysis_dir / "overlay.mp4", prep.frame_index, prep.image_smooth,
                           (track.width, track.height), prep.bats, info.fps, RENDER_MAX_SIDE,
                           opts.trim_start_s, opts.trim_end_s,
                           progress=lambda f: progress(0.83 + 0.16 * f, "Rendering overlay video"),
-                          measured=prep.measured)
+                          measured=prep.measured, bat=drawn, t=prep.motion.t)
     result["overlay"] = {"file": "overlay.mp4", "fps": info.fps, "size": list(size), "frames": int(len(prep.motion.t))}
     result["processing_s"] = round(time.time() - started, 1)
     write_json(analysis_dir / "result.json", result)
@@ -401,10 +457,12 @@ def run(analysis_dir: Path, opts: Options, input_path: Path,
     return result
 
 
-def recompute_with_events(analysis_dir: Path, opts: Options, input_path: Path, manual: dict[str, int | None]) -> dict:
+def recompute_with_events(analysis_dir: Path, opts: Options, input_path: Path, manual: dict[str, int | None],
+                          marks: list[dict] | None = None) -> dict:
     """Re-derive every metric with user-corrected event samples (no new pose estimation). Events the user set,
     now or in an earlier correction, stay where they are; the others are found again around them, and the notes
-    about them are written afresh."""
+    about them are written afresh. `marks` are bats the user marked ({sample, tip, knob}, analysis pixels); None keeps
+    the earlier ones."""
     ref = get_reference()
     prev = read_json(analysis_dir / "result.json")
     track = PoseTrack.load(analysis_dir / "pose.npz")
@@ -422,24 +480,49 @@ def recompute_with_events(analysis_dir: Path, opts: Options, input_path: Path, m
     for k, v in fixed.items():
         if not 0 <= v < n:
             raise ValueError(f"{k} frame {v} is outside 0..{n - 1}")
-    ev = detect_events(prep.motion.t, kinematics(prep.motion), calib_for_view(ref.calibration, prep.camera_view), fixed)
+    kin = kinematics(prep.motion)
+    ev = detect_events(prep.motion.t, kin, calib_for_view(ref.calibration, prep.camera_view), fixed)
+    bat, bat_fit, redraw = prev.get("bat"), None, False
+    if (analysis_dir / "bat.npz").exists() and bat_track.available():
+        seen = bat_track.Seen.load(analysis_dir / "bat.npz")
+        old = (bat or {}).get("marks") or []
+        redraw = marks is not None or (fixed.get("contact") is not None and fixed["contact"] != prev["events"]["contact"]["sample"])
+        marks = old if marks is None else marks
+        given = prep.motion.t[fixed["contact"]] if "contact" in fixed else None
+        if given is not None and not seen.covers(given):        # contact was far off: look where it really is
+            video = analysis_dir / prev["video"]["decoded_path"]
+            seen, _ = bat_track.quiet(bat_track.look, video if video.exists() else input_path, prep, opts.height_m,
+                                      ref.height_per_leg_length, given, (track.width, track.height), opts.bat_m,
+                                      opts.trim_start_s, opts.trim_end_s)
+            marks = [m for m in (old if marks is None else marks) if m["sample"] in seen.sample]
+            seen.save(analysis_dir / "bat.npz")
+        if given is not None:
+            seen.body_t = float(given)                         # the user's contact overrules the body's
+        found = bat_track.quiet(bat_track.refit, seen, given, opts.bat_m, marks)
+        bat = _bat_result(found, seen, prep, opts, marks)
+        bat_fit = found if bat["available"] else None
+        if "contact" not in fixed:
+            ev = _contact_from_bat(prep, kin, ev, ref, bat_fit, fixed)
+    elif marks:
+        raise ValueError("Re-run this clip first: it was analysed before the app could follow the bat.")
+    drawn = None if bat_fit is None else bat_track.image_path(bat_fit, prep.motion.t)
     validate_order(ev, n)
     readable = analysis_dir / prev["video"]["decoded_path"]
     if not readable.exists():
         readable = input_path
-    result = assemble(prep, ev, ref, opts, prev["video"])
+    result = assemble(prep, ev, ref, opts, prev["video"], bat)
     result["keyframes"] = render_keyframes(readable, analysis_dir / "keyframes", prep.frame_index, prep.image_smooth,
                                            (track.width, track.height), prep.bats, ev.as_dict(), RENDER_MAX_SIDE,
-                                           opts.trim_start_s, opts.trim_end_s, prep.measured)
+                                           opts.trim_start_s, opts.trim_end_s, prep.measured, drawn, prep.motion.t)
     for k in ("overlay", "processing_s"):
         if k in prev:
             result[k] = prev[k]
-    if prev.get("analysis_version") != __version__ and "overlay" in prev:
-        # the skeleton in the old overlay came from the older tracking
+    if (prev.get("analysis_version") != __version__ or redraw) and "overlay" in prev:
+        # the skeleton in the old overlay came from the older tracking, or the bat moved
         fps = prev["overlay"]["fps"]
         size = render_overlay(readable, analysis_dir / "overlay.mp4", prep.frame_index, prep.image_smooth,
                               (track.width, track.height), prep.bats, fps, RENDER_MAX_SIDE, opts.trim_start_s,
-                              opts.trim_end_s, measured=prep.measured)
+                              opts.trim_end_s, measured=prep.measured, bat=drawn, t=prep.motion.t)
         result["overlay"] = {"file": "overlay.mp4", "fps": fps, "size": list(size), "frames": n}
     if prev.get("llm_report"):
         result["llm_report"] = prev["llm_report"] | {"stale": True}

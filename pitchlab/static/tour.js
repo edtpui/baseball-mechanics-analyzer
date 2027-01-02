@@ -12,7 +12,7 @@ const newPage = hash => /^#\/(swings\/|flights\/)?new$/.test(hash);
 // `at`: what to point at (none: a card in the middle). `go`: the page it is on, opened only if we are not on one like it.
 export const INTRO = [
   { title: "Welcome", text: "This app measures a pitch or a swing from a phone video and compares it with lab data from Driveline athletes. The tour takes about a minute." },
-  { at: ".topbar nav", title: "Three tools", text: "Pitching mechanics and Swing mechanics follow the body. Pitch tracking follows the ball: speed, break and spin. Each needs its own kind of clip." },
+  { at: ".topbar nav", title: "Three tools", text: "Pitching mechanics follows the body, Swing mechanics the body and the bat. Pitch tracking follows the ball: speed, break and spin. Each needs its own kind of clip." },
   { go: "#/new", at: ".tips", title: "Film it right", text: "This matters most. Use slow motion (240 fps if your phone has it) and a tripod, film from the side and keep the whole body in the picture. Every upload page has its own checklist.",
     flight: "This matters most. For pitch tracking use 240 fps and a tripod just behind the pitcher, aimed at the catcher, with home plate in the picture. The checklist here has the details." },
   { go: "#/new", at: ".dropzone", title: "Add your clip", text: "One pitch or one swing per clip. Trim off everything else if you can.",
@@ -27,6 +27,7 @@ export const RESULTS = [
   { at: "[data-tour=player]", title: "Check the video first", text: "The lines should sit on the body. Dashed lines were too blurred to see, so they were filled in from how athletes usually move.", flight: "Step through the clip and check that the drawn path follows the ball." },
   { at: "[data-tour=events]", title: "Are the moments right?", text: "The app finds the key moments by itself. If one is on the wrong frame, step to the right one, choose Set to current frame, then recompute. Many numbers depend on these.", flight: "If the release is on the wrong frame, step to the right one and choose Set release here. The speed depends on it." },
   { at: "[data-tour=warnings]", title: "Read the warnings", text: "They say what the app could not see and which numbers to be careful with." },
+  { at: "[data-tour=bat]", title: "The bat", text: "Its path from three sides, and its numbers at contact: bat speed, attack angle and more. If the drawn bat is off, you can mark it yourself at the end of this part." },
   { at: "[data-tour=metrics]", title: "You against the lab group", text: "Percentile shows where you fall; it is not a grade. Confidence shows how far to trust a number: give Low ones little weight." },
   { at: "[data-tour=drills]", title: "What to work on", text: "Drills from Driveline and Tread Athletics for each number that is off. Start with the first ones: those marked Low confidence may not be real. Then film again from the same spot." },
 ];

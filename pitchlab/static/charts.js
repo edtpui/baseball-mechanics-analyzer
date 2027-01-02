@@ -102,7 +102,7 @@ export function lineChart(opts) {
     item.className = "legend-item";
     const key = document.createElement("span");
     key.className = "line-key dashed";
-    item.append(key, document.createTextNode("Dashed: limb not seen, position estimated"));
+    item.append(key, document.createTextNode("Dashed: not seen there, estimated"));
     note.appendChild(item);
     wrap.appendChild(note);
   }

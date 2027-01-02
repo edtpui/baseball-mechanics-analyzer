@@ -66,12 +66,16 @@ pitchlab/            analysis package + FastAPI server (server.py) + static web 
   flight/            pitch tracking: geometry (camera), detect/blob/track/measure (ball), trajectory, spin,
                      render (tracer, seam strip), pipeline, jobs, api (routes under /api/flights)
   static/flight.js   pitch-tracking pages (list, upload, field marking, results)
+  swing/bat*.py      the bat: bat_detect (in the picture), bat (3D motion model and fit), bat_metrics, bat_track (from clip to
+                     result)
   swing/             swing mechanics: preprocess, events, kinematics, metrics, driveline, reference, model,
                      coaching, render, pipeline, jobs, api (routes under /api/swings)
   static/swing.js    swing pages (list, upload, results, hitting reference)
+  static/bat.js      the bat section of a swing result: path views, table, marking the bat by hand
   static/drills.js, tour.js   the drills section and the first-visit tour
   static/tokens.css, base.css, app.css   the Console theme's tokens, the base rules, the screens
-scripts/             fetch_assets.py, build_reference.py (pitching); swing_fetch_assets.py, swing_build_reference.py;
+scripts/             fetch_assets.py, build_reference.py (pitching); swing_fetch_assets.py, swing_build_reference.py,
+                     bat_build_reference.py;
                      make_figures.py (README figures, needs matplotlib)
 docs/                methods, results and limitations per analysis, this page, the figures
 tests/               pytest suite (synthetic skeletons, virtual-camera Driveline clips, API, rendering;

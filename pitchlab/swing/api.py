@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -42,8 +43,26 @@ class Rerun(BaseModel):
     height_cm: float | None = None
     weight_kg: float | None = None
     bat_speed_mph: float | None = None
+    bat_length_in: float | None = None
     level: str | None = None
     label: str | None = None
+
+
+Share = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+
+
+class BatMark(BaseModel):
+    """Both ends of the bat in one frame, as fractions of the picture's width and height."""
+    model_config = ConfigDict(extra="forbid")
+    sample: int = Field(ge=0)
+    tip: tuple[Share, Share]
+    knob: tuple[Share, Share]
+
+
+class BatMarks(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    marks: list[BatMark] = Field(max_length=60)
+
 
 def _num(v: str | None) -> float | None:
     if v is None or str(v).strip() == "":
@@ -89,6 +108,7 @@ def make_router(jobs: SwingJobs) -> APIRouter:
         bats: str = Form("auto"), alignment: str = Form("square"), model: str = Form("full"),
         capture_fps: str | None = Form(None), trim_start_s: str | None = Form(None), trim_end_s: str | None = Form(None),
         height_cm: str | None = Form(None), weight_kg: str | None = Form(None), bat_speed_mph: str | None = Form(None),
+        bat_length_in: str | None = Form(None),
         level: str | None = Form(None), label: str = Form(""),
     ) -> dict:
         try:
@@ -103,6 +123,7 @@ def make_router(jobs: SwingJobs) -> APIRouter:
             opts = Options(bats=bats, alignment=alignment, model=model, capture_fps=_num(capture_fps),
                            trim_start_s=_num(trim_start_s), trim_end_s=_num(trim_end_s), height_cm=_num(height_cm),
                            weight_kg=_num(weight_kg), bat_speed_mph=_num(bat_speed_mph),
+                           bat_length_in=_num(bat_length_in),
                            level=level or None, label=label).validate()
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -150,16 +171,30 @@ def make_router(jobs: SwingJobs) -> APIRouter:
 
     @r.post("/{swing_id}/events")
     def edit_events(swing_id: str, body: EventEdit) -> dict:
+        return _recompute(swing_id, body.model_dump(), None)
+
+    @r.post("/{swing_id}/bat")
+    def mark_bat(swing_id: str, body: BatMarks) -> dict:
+        """Bats marked by hand replace what was found in those frames; an empty list takes the marks back."""
+        return _recompute(swing_id, {}, body.marks)
+
+    def _recompute(swing_id: str, events: dict, marks: list[BatMark] | None) -> dict:
         meta_or_404(swing_id)
         with jobs.lock(swing_id):
             meta = meta_or_404(swing_id)
             if meta.get("status") != "done":
                 raise HTTPException(409, "analysis is not finished")
             d = jobs.path(swing_id)
-            outdated = jobs.outdated(meta, read_json(d / "result.json"))
+            before = read_json(d / "result.json")
+            outdated = jobs.outdated(meta, before)
+            extra = {}
+            if marks is not None:
+                w, h = before["video"]["analysis_size"]
+                extra["marks"] = [{"sample": m.sample, "tip": [m.tip[0] * w, m.tip[1] * h], "knob": [m.knob[0] * w, m.knob[1] * h]}
+                                  for m in marks]
             try:
                 result = recompute_with_events(d, Options.from_dict(meta["options"]), d / meta["input_file"],
-                                               body.model_dump())
+                                               events, **extra)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
             jobs.update_summary(swing_id, result)

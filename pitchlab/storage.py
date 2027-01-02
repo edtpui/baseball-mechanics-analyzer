@@ -47,6 +47,18 @@ def _finite(o):
     return o
 
 
+def replace_file(src: Path, dst: Path) -> None:
+    """Put a finished file in place of `dst` in one step, waiting out a reader on Windows."""
+    for attempt in range(_REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.05)
+
+
 def write_json(path: Path, data: dict) -> None:
     """Replace `path` in one step: a reader, a crash or a power cut sees the old file or the new one, never half
     of it. The temporary name is unique because two requests may write the same file at once."""
@@ -57,14 +69,7 @@ def write_json(path: Path, data: dict) -> None:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        for attempt in range(_REPLACE_TRIES):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == _REPLACE_TRIES - 1:
-                    raise
-                time.sleep(0.05)
+        replace_file(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 

@@ -4,7 +4,8 @@
 
 Upload a phone video of one swing (**Swing mechanics -> New swing**) and get back a skeleton overlay, the four
 key positions (leg lift, load, foot plant, contact), 25 mechanics metrics with percentiles against 677 swings
-from 98 Driveline hitters, the kinematic sequence, hand speed, model estimates of bat speed and exit velocity,
+from 98 Driveline hitters, the path of the bat in 3D with eleven numbers measured from it (see [The bat](#the-bat)), the kinematic
+sequence, hand speed, model estimates of bat speed and exit velocity,
 and a coaching summary. It uses the same pose model, filtering and job queue as the pitching analysis; events,
 metrics, models and coaching rules are the swing's own (`pitchlab/swing/`), with its own reference bundle
 built from Driveline's hitting data (`assets/swing/`).
@@ -47,6 +48,59 @@ built from Driveline's hitting data (`assets/swing/`).
    simulating phone video: resampling to 240/120/60/30 fps, per-frame plus slowly drifting joint noise,
    pelvis-centring, the app's filter, hands blurred out around contact and reconstructed by a prior that has not seen that hitter, and a perspective camera at a random tripod
    position. Percentiles, confidence ratings, event calibration and the models all come from these clips.
+
+## The bat
+
+The bat is followed in the video itself (`bat_detect.py`, `bat.py`, `bat_track.py`, `bat_metrics.py`), from about 0.3 s before
+contact to just after it.
+
+1. **Finding it.** In a still shot the bat is the long thin thing that sweeps around the hands. Pixels that differ both from
+   35 ms earlier and from 35 ms later are read along rays from the hands; the bat is the direction that is filled up to a clear
+   end. One path through all frames is chosen together, so a single confusing frame does not derail it. A blurred bat covers the
+   fan it swept during the exposure; its axis is the middle of that fan.
+2. **Making it 3D.** One camera does not see depth. It follows from the bat's fixed length, from perspective, and from how bats
+   move: a statistical model (mean swing plus 34 components) of the hand point, the bat's direction and the wrists, learned from
+   Driveline's bat markers. The fit finds the swing, the moment of contact and the camera together, with a robust weighting so
+   that wrong samples drop out. The frames in which the ball touches the barrel count less.
+3. **Contact.** The bat gives the moment of contact more precisely than the body, so the contact event comes from it (source
+   *bat*) unless you set it yourself.
+4. **Refusing.** No bat numbers are shown when the bat is seen where the fitted swing has it in under 87% of the last 60 ms before
+   contact or 55% of the last 150 ms, when what was followed does not fit a swing, when the bat and the body disagree on contact by
+   more than 30 ms, when the clip ends before contact, or below 50 fps. In tests with rendered scenes, dark bats and missing bats
+   were refused this way; forearms can pass for a bat early in the swing, but not in the last 60 ms. You can then mark both ends of
+   the bat in six or more frames, and the same fit runs on your marks alone.
+
+Enter the **bat length** (33 in is assumed): an inch is worth about 3 mph of bat speed and 3% of swing length.
+
+Typical / 90th-percentile error on simulated video, 120 swings, hitters the model had not seen. *Lab r* compares this app's
+definition on the markers with Driveline's own number where they publish one.
+
+| | Lab r | Side, 240 fps | Side, 120 fps | Side, 60 fps | Behind, 240 fps |
+|---|---|---|---|---|---|
+| Moment of contact (ms) | – | 1.2 / 3.2 | 1.5 / 4.4 | 2.0 / 5.5 | 1.9 / 5.1 |
+| Bat speed (mph) | 0.90 | 1.9 / 4.9 | 2.1 / 4.7 | 2.4 / 4.1 | 2.1 / 5.4 |
+| Barrel end speed (mph) | – | 2.7 / 6.0 | 2.7 / 6.0 | 3.0 / 5.2 | 2.4 / 6.4 |
+| Attack angle (°) | 0.96 | 1.5 / 3.7 | 1.9 / 5.2 | 2.3 / 6.4 | 2.1 / 5.7 |
+| Attack direction (°) | – | 3.9 / 8.4 | 4.1 / 8.6 | 4.2 / 10.1 | 3.5 / 9.9 |
+| Vertical bat angle (°) | – | 2.2 / 5.8 | 2.2 / 6.3 | 2.5 / 6.0 | 1.4 / 4.1 |
+| Swing plane tilt (°) | – | 2.5 / 5.8 | 2.2 / 6.0 | 2.1 / 6.3 | 1.3 / 3.3 |
+| On-plane share (%) | – | 2.7 / 9.3 | 2.7 / 9.4 | 3.2 / 8.6 | 2.1 / 9.0 |
+| Time to contact (ms) | – | 2.6 / 7.1 | 2.7 / 8.4 | 3.7 / 9.4 | 3.5 / 8.7 |
+| Swing length (ft) | – | 0.21 / 0.54 | 0.23 / 0.61 | 0.28 / 0.76 | 0.27 / 0.78 |
+| Peak hand speed (mph) | 0.97 | 0.7 / 1.4 | 0.6 / 1.6 | 0.6 / 1.6 | 0.8 / 2.0 |
+| Peak bat rotation speed (deg/s) | – | 85 / 195 | 73 / 206 | 69 / 194 | 70 / 169 |
+
+**What "bat speed" means here.** It is the speed of the sweet spot, 6.5 in from the end of the barrel, at the moment of contact. On the
+647 lab swings that also had a Blast sensor on the bat, it reads 0.8 mph higher than the sensor on average, with a scatter of 4.4 mph from
+swing to swing (r = 0.70). Driveline's published value matches an instant 5.6 ms earlier, when the barrel is still speeding up: it is
+2.8 mph lower than ours on average, and its attack angle 7 degrees lower. The very end of the barrel moves about 16 mph faster
+than the sweet spot, so a reading taken there is not comparable. The attack angle changes by about a degree per millisecond at contact, so
+its error is mostly the error in timing contact.
+
+**On real footage** there is one clip so far (a tee swing, 240 fps, indoors). Against 24 frames marked by hand, the end of the barrel
+was off by a median of 2 cm, and contact fell on the frame in which the ball is struck. Two checks that do not use the bat model agree with
+it: the baseball's own size gives the same scale at the barrel within 1%, and the flicker of the room lights confirms the frame rate. No
+bat sensor was on the bat.
 
 ## What the Driveline data showed
 
@@ -140,11 +194,14 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
 
 ## Limitations
 
+- The bat needs a still camera and has to stand out from what is behind it. Netting that moves, a dark bat on a dark background
+  or a bat leaving the picture can defeat it; the app then says so instead of showing numbers.
+- The bat's depth rests partly on how the lab's hitters swing. A very unusual swing is pulled toward theirs, and attack
+  direction, which is mostly depth from the side, is the least certain number.
 - All accuracy numbers above come from **simulated** video built from lab data. Real phone footage adds motion
   blur, occlusion (the bat, cage netting) and pose-model bias (MediaPipe's 3D depth in particular) that the
-  simulation only approximates, so treat the ratings as best case. The full pipeline has not yet been run on
-  real swing footage: the tests render Driveline swings into MediaPipe-format landmarks, and the one real
-  pose-model run in the suite is a clip with no person in it.
+  simulation only approximates, so treat the ratings as best case. The full pipeline has been run on
+  one real swing; the tests render Driveline swings into MediaPipe-format landmarks.
 - From behind the catcher, contact timing leans on MediaPipe's depth estimate for the hands and shoulders,
   which is noisier on real footage than in the simulation. Film side-on when you can.
 - A camera 12-20 degrees off square is corrected for (those ratings drop a level); beyond 20 degrees rotation angles are
@@ -152,10 +209,10 @@ Predictions with cross-validated R² below 0.25 are not shown as numbers.
 - A slow-motion clip uploaded without its capture frame rate is refused when the hands move at less than half a hitter's
   usual speed; 60 fps footage played at 30 is close enough to a slow swing that it is mostly only warned about.
 - Peak hand speed is measured relative to the pelvis and converted to mph with the height you enter; it is not
-  a bat-sensor reading. The bat itself is not tracked.
+  a bat-sensor reading. (The bat section has the speed of the hands on the bat, which is absolute.)
 - The reference group is 98 hitters, mostly college (517 of 677 swings), hitting machine pitches at about
   65 mph from 40 ft. Youth hitters and game swings sit outside it.
-- Bat speed and exit velocity estimates are weak: the mechanics add little to height and weight, and exit
+- The *model* estimates of bat speed (used only when the bat could not be followed) and exit velocity are weak: the mechanics add little to height and weight, and exit
   velocity depends on contact quality that body motion cannot show. Estimates with cross-validated R² below
   0.25 are not shown as numbers.
 - One hitter in frame works best. With several people, the largest person in the first detection is tracked.

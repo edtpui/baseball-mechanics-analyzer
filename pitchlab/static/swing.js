@@ -1,3 +1,4 @@
+import { batBlock } from "./bat.js";
 import { drillsBlock } from "./drills.js";
 // Swing mechanics: one swing from a slow-motion clip, compared with Driveline's hitters. Views: list, upload,
 // progress, results, reference. The helpers (el, api, section, ...) come from app.js so every section of the
@@ -31,17 +32,17 @@ export function swingViews(h) {
           el("a", { class: "button", href: "#/swings/new", text: "Upload a swing video" }))));
         return;
       }
-      const heads = [["Clip"], ["Uploaded"], ["Status"], ["Frame rate", "num"], ["Camera"], ["Est. bat speed", "num"], ["Warnings", "num"]];
+      const heads = [["Clip"], ["Uploaded"], ["Status"], ["Frame rate", "num"], ["Camera"], ["Bat speed", "num"], ["Warnings", "num"]];
       const tb = el("tbody");
       for (const m of items) {
-        const v = m.summary?.predictions?.bat_speed_mph;
+        const seen = m.summary?.bat_speed_mph, v = seen ?? m.summary?.predictions?.bat_speed_mph;
         tb.append(el("tr", {},
           el("td", {}, el("a", { href: `#/s/${m.id}`, text: m.options?.label || m.filename })),
           el("td", { class: "muted small", text: fmtDate(m.created_utc) }),
           el("td", {}, statusCell(m)),
           el("td", { class: "num", text: m.summary ? `${m.summary.fps} fps` : "–" }),
           el("td", { text: m.summary?.camera_view || "–" }),
-          el("td", { class: "num", text: v ? `${v} mph` : "–" }),
+          el("td", { class: "num", text: v ? `${v} mph${seen ? "" : " (est.)"}` : "–" }),
           el("td", { class: "num", text: m.summary ? String(m.summary.warnings) : "–" })));
       }
       body.replaceChildren(el("section", { class: "block" }, stackTable(el("table", {},
@@ -95,6 +96,7 @@ export function swingViews(h) {
       el("div", { class: "sep", text: "Hitter (optional - height enables hand speed in mph; height and weight enable the bat-speed estimate)" }),
       el("label", { class: "f", text: "Height" }), (body.height.dataset.tour = "body", body.height),
       el("label", { class: "f", text: "Weight" }), body.weight,
+      el("label", { class: "f", text: "Bat length" }), el("div", { class: "row" }, num("bat_length_in", { "aria-label": "Bat length, inches", min: 24, max: 36, placeholder: "33" }), el("span", { class: "muted small", text: "inches; an inch is worth about 3 mph of bat speed" })),
       el("label", { class: "f", text: "Bat speed (sensor)" }), el("div", { class: "row" }, num("bat_speed_mph", { min: 30, max: 110 }), el("span", { class: "muted small", text: "mph from a bat sensor (used to pick the comparison group)" })),
       el("label", { class: "f", text: "Level" }), el("select", { name: "level" }, LEVELS.map(([v, t]) => el("option", { value: v, text: t }))),
       el("div", {}), el("div", { class: "row" }, submit, bar, status));
@@ -110,10 +112,11 @@ export function swingViews(h) {
         checkTrim(fd0.get("trim_start_s"), fd0.get("trim_end_s"));
         size = body.read();
         inRange(fd0.get("bat_speed_mph"), 30, 110, "Bat speed", "mph");
+        inRange(fd0.get("bat_length_in"), 24, 36, "Bat length", "in");
       } catch (err) { status.textContent = err.message; return; }
       const fd = new FormData();
       fd.append("file", file.files[0]);
-      for (const k of ["label", "bats", "alignment", "capture_fps", "trim_start_s", "trim_end_s", "model", "bat_speed_mph", "level"]) {
+      for (const k of ["label", "bats", "alignment", "capture_fps", "trim_start_s", "trim_end_s", "model", "bat_speed_mph", "bat_length_in", "level"]) {
         const v = fd0.get(k);
         if (v !== null && v !== "") fd.append(k, v);
       }
@@ -186,8 +189,9 @@ export function swingViews(h) {
 
   function rerunOptions(meta, r) {
     return { meta, url: "/api/swings", onStarted: reload,
+      extra: [["bat_length_in", "Bat length", "inches", 24, 36, "33"]],
       side: { name: "bats", label: "Batting side", options: [["auto", "Detect"], ["R", "Right"], ["L", "Left"]] },
-      discards: !!r && (!!r.llm_report || EVENT_ORDER.some(k => r.events[k]?.source === "manual")) };
+      discards: !!r && (!!r.llm_report || !!r.bat?.marks?.length || EVENT_ORDER.some(k => r.events[k]?.source === "manual")) };
   }
 
   function renderFailed(root, meta) {
@@ -210,12 +214,13 @@ export function swingViews(h) {
     const goTo = e => { seek(r.events[e].sample); video.scrollIntoView({ block: "center" }); };
 
     // ---- video + events
-    const video = el("video", { src: `/api/swings/${id}/overlay.mp4`, controls: true, playsInline: true, muted: true, preload: "auto" });
+    const video = el("video", { src: `/api/swings/${id}/overlay.mp4?v=${encodeURIComponent(r.computed_utc)}`, controls: true, playsInline: true, muted: true, preload: "auto" });
     const nFrames = r.overlay.frames;
     const ofps = r.overlay.fps;
     const current = () => Math.max(0, Math.min(nFrames - 1, Math.floor(video.currentTime * ofps + 1e-4)));
     const seek = k => { video.pause(); video.currentTime = (Math.max(0, Math.min(nFrames - 1, k)) + 0.5) / ofps; };
     const readout = el("span", { class: "readout" });
+    const frame = el("div", { class: "video-frame" }, video);
     const charts = [];
     const update = () => {
       const k = current();
@@ -287,11 +292,21 @@ export function swingViews(h) {
       el("div", { class: "row", style: "display:flex;gap:10px;align-items:center;margin-top:8px" }, recompute,
         el("button", { class: "secondary", text: "Reset", onclick: () => { for (const k of EVENT_ORDER) edits[k] = r.events[k] ? r.events[k].sample : null; renderEvents(); } }),
         evStatus),
-      el("p", { class: "small muted", style: "margin-top:6px", text: "If an event is off, step to the right frame (keys , and .) and use “Set to current frame”. Events you set stay; the others are found again around them. Metrics recompute in a few seconds without re-running pose estimation." }));
+      el("p", { class: "small muted", style: "margin-top:6px", text: "If an event is off, step to the right frame (keys , and .) and use “Set to current frame”. Events you set stay; the others are found again around them. Metrics recompute without re-running pose estimation: in seconds, or about half a minute when contact moves, because the bat is measured and drawn again." }));
+
+    // ---- the bat
+    const bat = batBlock(h, { id, r, seek, current, frame, onResult: out => {
+      destroyers.forEach(d => d());
+      destroyers.length = 0;
+      renderDone(root, out.meta, out.result, !!out.outdated);
+    } });
+    if (bat) charts.push(...bat.charts);
 
     // ---- tiles
     const tiles = el("div", { class: "tiles" });
+    if (bat?.tile) tiles.append(bat.tile);
     for (const p of r.predictions || []) {
+      if (bat?.tile && p.target === "bat_speed_mph") continue;      // measured beats estimated
       const shown = p.reportable;
       tiles.append(el("div", { class: "tile" },
         el("div", { class: "label", text: `Estimated ${p.label.toLowerCase()}` }),
@@ -351,7 +366,7 @@ export function swingViews(h) {
       charts.push(c);
       multiples.append(el("div", {}, el("h3", { text: title }), c.node));
     }
-    destroyers.push(() => charts.forEach(c => c.destroy()));
+    destroyers.push(() => charts.forEach(c => c.destroy?.()));
     const csv = el("button", { class: "secondary", text: "Download time series (CSV)", onclick: () => downloadCsv(s, r, meta) });
 
     metricsBlock.dataset.tour = "metrics";
@@ -359,9 +374,10 @@ export function swingViews(h) {
       headRow(meta),
       ...(outdated ? [outdatedNotice(h, again)] : []),       // the DOM would print a null
       el("div", { class: "top-grid" },
-        el("section", { class: "block player", "data-tour": "player" }, video, controls, overlayLegend(el, r.quality.tracking), el("div", { style: "margin-top:14px" }, eventsBlock)),
+        el("section", { class: "block player", "data-tour": "player" }, frame, controls, bat?.bar || null, overlayLegend(el, r.quality.tracking, r.bat?.available), el("div", { style: "margin-top:14px" }, eventsBlock)),
         el("section", { class: "block" }, tiles, warnBlock)),
       section("Key positions", "click a frame to jump the video there", kf),
+      bat ? bat.section : "",
       metricsBlock,
       section("Kinematic sequence", "click the chart to move the video", seq.node,
         el("p", { class: "small muted", style: "margin-top:6px", text: "Peaks should go pelvis → shoulders → lead arm. Shoulder rotation speed is measured on the shoulder joints, which ride on the shoulder blades, so it runs faster than the trunk itself; read it for timing, not magnitude." })),

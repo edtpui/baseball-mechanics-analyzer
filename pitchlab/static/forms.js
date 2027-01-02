@@ -83,6 +83,7 @@ export function rerunPanel(h, o) {
     el("div", { class: "help", text: CAPTURE_HELP }),
     el("label", { class: "f", text: "Trim (seconds)" }), el("div", { class: "row" }, num("trim_start_s", "Trim start", { placeholder: "start" }), "to", num("trim_end_s", "Trim end", { placeholder: "end" })),
     el("label", { class: "f", text: "Pose model" }), pick("model", "Pose model", [["full", "Full"], ["heavy", "Heavy - most accurate"], ["lite", "Lite - fastest"]]),
+    (o.extra || []).flatMap(([name, label, unit, , , hint]) => [el("label", { class: "f", text: label }), el("div", { class: "row" }, num(name, label, { placeholder: hint }), el("span", { class: "muted small", text: unit }))]),
     el("div", {}), el("div", { class: "row" }, go, status),
     el("div", { class: "help", text: "Starts over from the stored video. Event corrections and the Claude report of the current result are discarded." }));
   form.addEventListener("submit", async e => {
@@ -92,16 +93,17 @@ export function rerunPanel(h, o) {
       checkTyped(form);
       inRange(fd.get("capture_fps"), 15, 2000, "Capture frame rate", "fps");
       checkTrim(fd.get("trim_start_s"), fd.get("trim_end_s"));
+      for (const [name, label, unit, lo, hi] of o.extra || []) inRange(fd.get(name), lo, hi, label, unit);
     } catch (err) { status.textContent = err.message; return; }
     for (const k of [o.side.name, "alignment", "model"]) body[k] = fd.get(k);
-    for (const k of ["capture_fps", "trim_start_s", "trim_end_s"]) body[k] = isBlank(fd.get(k)) ? null : Number(fd.get(k));
+    for (const k of ["capture_fps", "trim_start_s", "trim_end_s", ...(o.extra || []).map(x => x[0])]) body[k] = isBlank(fd.get(k)) ? null : Number(fd.get(k));
     await startRerun(api, o, body, go, status);
   });
   return el("details", { open: !!o.open }, el("summary", { text: "Re-run this clip with other settings" }), form);
 }
 
 async function startRerun(api, o, body, button, status) {
-  if (o.discards && !confirm("Re-run this analysis? Your event corrections and the Claude report will be discarded.")) return;
+  if (o.discards && !confirm("Re-run this analysis? Your corrections and the Claude report will be discarded.")) return;
   button.disabled = true;
   status.textContent = "Starting…";
   try {
@@ -132,9 +134,10 @@ export function reconstructedText(tracking) {
 }
 
 /** The line under the player that explains the overlay; null for overlays drawn before limbs could be dashed. */
-export function overlayLegend(el, tracking) {
+export function overlayLegend(el, tracking, bat = false) {
   if (!tracking) return null;
   return el("p", { class: "small muted overlay-legend" },
     el("span", { class: "limb-key" }), "tracked in the video", el("span", { class: "limb-key dashed" }),
-    "blurred or hidden, so reconstructed: from how athletes in the Driveline data move, or from the frames around it");
+    "blurred or hidden, so reconstructed: from how athletes in the Driveline data move, or from the frames around it",
+    bat ? [el("span", { class: "limb-key bat" }), "the bat, with its sweet spot (dot) and the path of its end"] : null);
 }

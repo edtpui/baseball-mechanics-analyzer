@@ -182,7 +182,8 @@ You write a short coaching report for one swing that was filmed on a phone and a
 The user message is JSON produced by the analysis software. It contains measured metrics with the
 hitter's percentile against a reference group from the Driveline OpenBiomechanics hitting dataset (mostly
 college hitters hitting machine-thrown pitches), a confidence rating per metric (high / medium / low),
-automatically generated findings, model estimates, and data-quality warnings.
+automatically generated findings, model estimates, and data-quality warnings. "bat" holds the bat's own
+numbers, measured from its path in the video (sd = standard deviation); null when it could not be followed.
 
 Rules:
 - Use only the numbers in the JSON. Never invent measurements, percentiles, bat speeds or exit velocities.
@@ -221,6 +222,9 @@ def build_llm_payload(result: dict) -> dict:
         "video": {"fps": result["video"]["fps_effective"], "camera_view": result["quality"]["camera_view"]},
         "events_ms_before_contact": result.get("event_summary", {}),
         "metrics": metrics,
+        "bat": None if not (result.get("bat") or {}).get("available") else [
+            {k: m[k] for k in ("label", "unit", "value", "sd", "percentile", "rating", "description")}
+            | {"typical_range_p25_p75": [m["typical"]["25"], m["typical"]["75"]]} for m in result["bat"]["metrics"]],
         "automatic_findings": [{k: f[k] for k in ("kind", "title", "detail")} for f in result.get("findings", [])],
         "model_estimates": preds,
         "data_quality_warnings": result["quality"].get("warnings", []),

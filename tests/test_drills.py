@@ -124,13 +124,13 @@ def test_every_tour_stop_exists_on_the_pages():
     import re
 
     from pitchlab.server import STATIC_DIR
-    src = {n: (STATIC_DIR / f"{n}.js").read_text(encoding="utf-8") for n in ("tour", "app", "swing", "flight", "drills")}
+    src = {n: (STATIC_DIR / f"{n}.js").read_text(encoding="utf-8") for n in ("tour", "app", "swing", "flight", "drills", "bat")}
     stops = set(re.findall(r"data-tour=(\w+)", src["tour"]))
-    assert stops == {"capture", "body", "player", "events", "warnings", "metrics", "drills"}
+    assert stops == {"capture", "body", "player", "events", "warnings", "metrics", "drills", "bat"}
 
     def tagged(text):
         return set(re.findall(r'"data-tour": "(\w+)"', text)) | set(re.findall(r'dataset\.tour = "(\w+)"', text)) \
             | set(re.findall(r'tagged\([^)]*"(\w+)"\)', text))
-    assert stops <= tagged(src["app"]) | tagged(src["drills"])
-    assert stops <= tagged(src["swing"]) | tagged(src["drills"])
+    assert stops - {"bat"} <= tagged(src["app"]) | tagged(src["drills"])        # only swings have a bat
+    assert stops <= tagged(src["swing"]) | tagged(src["drills"]) | tagged(src["bat"])
     assert {"capture", "player", "events", "warnings"} <= tagged(src["flight"])

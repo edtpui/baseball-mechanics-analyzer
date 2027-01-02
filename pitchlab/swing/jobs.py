@@ -22,6 +22,7 @@ def summary_of(result: dict) -> dict:
             "camera_view": result["quality"]["camera_view"],
             "warnings": len(result["quality"]["warnings"]),
             "analysis_version": result.get("analysis_version"),
+            "bat_speed_mph": next((round(m["value"], 1) for m in (result.get("bat") or {}).get("metrics", []) if m["key"] == "bat_speed"), None),
             "predictions": {p["target"]: round(p["value"], 1) for p in result.get("predictions", []) if p["reportable"]}}
 
 
