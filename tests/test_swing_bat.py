@@ -230,6 +230,6 @@ def test_matches_drivelines_own_bat_numbers():
     if ref is None:
         pytest.skip("bat reference not built")
     assert ref["validity"]["bat_speed"]["r"] > 0.85 and ref["validity"]["attack_angle"]["r"] > 0.94
-    assert abs(ref["sensor"]["bias"]) < 1.5                  # bat speed means what a bat sensor says
+    assert 0.0 < ref["sensor"]["bias"] < 3.0                # bat speed is close to what a bat sensor says
     side = ref["accuracy"]["side"]["240"]
     assert side["bat_speed"]["median_error"] < 3 and side["attack_angle"]["median_error"] < 3 and side["contact_ms"]["median_error"] < 3

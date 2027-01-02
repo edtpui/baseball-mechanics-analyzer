@@ -78,26 +78,28 @@ definition on the markers with Driveline's own number where they publish one.
 | | Lab r | Side, 240 fps | Side, 120 fps | Side, 60 fps | Behind, 240 fps |
 |---|---|---|---|---|---|
 | Moment of contact (ms) | – | 1.2 / 3.2 | 1.5 / 4.4 | 2.0 / 5.5 | 1.9 / 5.1 |
-| Bat speed (mph) | 0.90 | 1.9 / 4.9 | 2.1 / 4.7 | 2.4 / 4.1 | 2.1 / 5.4 |
+| Bat speed (mph) | 0.90 | 2.0 / 5.0 | 2.1 / 4.9 | 2.5 / 4.1 | 2.1 / 5.5 |
 | Barrel end speed (mph) | – | 2.7 / 6.0 | 2.7 / 6.0 | 3.0 / 5.2 | 2.4 / 6.4 |
-| Attack angle (°) | 0.96 | 1.5 / 3.7 | 1.9 / 5.2 | 2.3 / 6.4 | 2.1 / 5.7 |
-| Attack direction (°) | – | 3.9 / 8.4 | 4.1 / 8.6 | 4.2 / 10.1 | 3.5 / 9.9 |
+| Attack angle (°) | 0.96 | 1.6 / 3.7 | 1.9 / 5.2 | 2.3 / 6.4 | 2.1 / 5.7 |
+| Attack direction (°) | – | 3.9 / 8.3 | 4.0 / 8.6 | 4.2 / 10.2 | 3.5 / 10.0 |
 | Vertical bat angle (°) | – | 2.2 / 5.8 | 2.2 / 6.3 | 2.5 / 6.0 | 1.4 / 4.1 |
-| Swing plane tilt (°) | – | 2.5 / 5.8 | 2.2 / 6.0 | 2.1 / 6.3 | 1.3 / 3.3 |
-| On-plane share (%) | – | 2.7 / 9.3 | 2.7 / 9.4 | 3.2 / 8.6 | 2.1 / 9.0 |
+| Swing plane tilt (°) | – | 2.6 / 5.9 | 2.2 / 6.0 | 2.1 / 6.2 | 1.3 / 3.3 |
+| On-plane share (%) | – | 2.7 / 9.4 | 3.0 / 9.5 | 3.1 / 8.6 | 2.1 / 8.9 |
 | Time to contact (ms) | – | 2.6 / 7.1 | 2.7 / 8.4 | 3.7 / 9.4 | 3.5 / 8.7 |
 | Swing length (ft) | – | 0.21 / 0.54 | 0.23 / 0.61 | 0.28 / 0.76 | 0.27 / 0.78 |
 | Peak hand speed (mph) | 0.97 | 0.7 / 1.4 | 0.6 / 1.6 | 0.6 / 1.6 | 0.8 / 2.0 |
 | Peak bat rotation speed (deg/s) | – | 85 / 195 | 73 / 206 | 69 / 194 | 70 / 169 |
 
-**What "bat speed" means here.** It is the speed of the sweet spot, 6.5 in from the end of the barrel, at the moment of contact. On the
-647 lab swings that also had a Blast sensor on the bat, it reads 0.8 mph higher than the sensor on average, with a scatter of 4.4 mph from
-swing to swing (r = 0.70). Driveline's published value matches an instant 5.6 ms earlier, when the barrel is still speeding up: it is
-2.8 mph lower than ours on average, and its attack angle 7 degrees lower. The very end of the barrel moves about 16 mph faster
+**What "bat speed" means here.** It is the speed of the sweet spot, 6 in from the end of the barrel, at the moment of contact. On the
+647 lab swings that also had a Blast sensor on the bat, it reads 2.1 mph higher than the sensor on average, with a scatter of 4.4 mph from
+swing to swing (r = 0.70). Driveline's published value is for a point 6.5 in from the end (about 1 mph slower) and
+matches an instant 5.6 ms earlier, when the barrel is still speeding up: it is
+4.1 mph lower than ours on average, and its attack angle 7 degrees lower. The very end of the barrel moves about 15 mph faster
 than the sweet spot, so a reading taken there is not comparable. The attack angle changes by about a degree per millisecond at contact, so
 its error is mostly the error in timing contact.
 
-**On real footage** there is one clip so far (a tee swing, 240 fps, indoors). Against 24 frames marked by hand, the end of the barrel
+**On real footage** there are two clips so far (tee swings, 240 fps, indoors); both were followed to contact. Against 24 frames of the
+first marked by hand, the end of the barrel
 was off by a median of 2 cm, and contact fell on the frame in which the ball is struck. Two checks that do not use the bat model agree with
 it: the baseball's own size gives the same scale at the barrel within 1%, and the flicker of the room lights confirms the frame rate. No
 bat sensor was on the bat.

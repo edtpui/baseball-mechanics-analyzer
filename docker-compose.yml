@@ -5,7 +5,7 @@ services:
     build:
       context: .
       target: app
-    image: baseball-mechanics-analyzer:0.3.0
+    image: baseball-mechanics-analyzer:0.3.1
     container_name: baseball-mechanics-analyzer
     restart: unless-stopped
     # Localhost only. Tailnet devices reach it through `tailscale serve` on this PC (see README);

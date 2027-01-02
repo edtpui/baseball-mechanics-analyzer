@@ -83,8 +83,8 @@ prior had not seen these athletes.
 | | Typical error | 90th percentile |
 |---|---|---|
 | Moment of contact | 1.2 ms | 3.2 ms |
-| Bat speed | 1.9 mph | 4.9 mph |
-| Attack angle | 1.5° | 3.7° |
+| Bat speed | 2.0 mph | 5.0 mph |
+| Attack angle | 1.6° | 3.7° |
 | Vertical bat angle | 2.2° | 5.8° |
 | Swing length | 0.2 ft | 0.5 ft |
 

@@ -8,8 +8,8 @@ and the camera that together explain the bat seen in every frame, weighting samp
 leaving the barrel, a sleeve) do not matter. Its covariance gives the uncertainty of every number derived from it.
 
 Frame: the app's canonical one - +x toward the pitcher, +y toward the right-handed batter's box, +z up; left-handed
-hitters mirrored. Lengths in metres. The hand point is 6 in from the knob and the sweet spot 6.5 in from the end of
-the barrel, which is where Driveline places them.
+hitters mirrored. Lengths in metres. The hand point is 6 in from the knob, where Driveline places it, and the sweet
+spot 6 in from the end of the barrel.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from scipy.signal import savgol_filter
 
 IN = 0.0254
 HAND_FROM_KNOB = 6.0 * IN
-SWEET_FROM_END = 6.5 * IN
+SWEET_FROM_END = 6.0 * IN             # where speed is read; Driveline's marker point is half an inch further in
 DEFAULT_BAT_M = 33.0 * IN
 MPS_TO_MPH = 2.2369363
 GRID_HZ = 240.0

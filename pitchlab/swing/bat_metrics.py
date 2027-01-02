@@ -3,7 +3,8 @@ for Driveline's markers, so the lab swings give both the typical ranges and the 
 
 Contact values are read at the moment of contact, before the impact slows the barrel. Driveline's published values match
 an instant 5.6 ms earlier, when the barrel is still gaining speed (about 2 mph less) and has not turned up as far (about
-6 degrees less attack angle). The speed at contact is the one that agrees with the Blast sensors on the same swings."""
+6 degrees less attack angle). Blast sensors on the same swings read about 2 mph lower than this speed
+(they agree to within 1 mph at 6.5 in from the end)."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -30,7 +31,7 @@ class BatMetric:
 
 
 METRICS: tuple[BatMetric, ...] = (
-    BatMetric("bat_speed", "Bat speed", "mph", 1, "Speed of the sweet spot, 6.5 in from the end of the barrel, as it meets the ball. Bat sensors report about this.", "bat_speed_mph_contact_x"),
+    BatMetric("bat_speed", "Bat speed", "mph", 1, "Speed of the sweet spot, 6 in from the end of the barrel, as it meets the ball. A Blast sensor reads about 2 mph lower on average.", "bat_speed_mph_contact_x"),
     BatMetric("barrel_end_speed", "Barrel end speed", "mph", 1, "Speed of the very end of the bat at contact: always higher, because it is further from the hands. Do not compare it "
               "with a bat-speed reading."),
     BatMetric("attack_angle", "Attack angle", "deg", 0, "How steeply the sweet spot travels up (+) or down (-) at contact. A pitch comes in "
